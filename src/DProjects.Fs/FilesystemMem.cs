@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace DProjects.Fs {
 
@@ -208,55 +209,16 @@ namespace DProjects.Fs {
 
         //methods LEVEL 2
         public override Entry SaveFile(string path, Stream stream, SaveFileSettings settings) {
-            if (IsReadonly) throw new InvalidOperationException("Unable to modify filesystem: filesystem is readonly");
-            if (!ExistsDirectory(PathUtils.GetPathParent(path))) throw new Exception("Unable to modify filesystem: parent path not found");
-            MyEntry? entry = null;
-            Entry? result = null;
-            byte[] content = StreamUtils.ReadBytes(stream);
-            PathUtils.Validate(path);
-            mReaderWriterLock.EnterUpgradeableReadLock();
-            try {
-                entry = mEntry.GetEntry(path);
-                if (entry == null) {
-                    var parent = mEntry.GetEntry(PathUtils.GetPathParent(path));
-                    if (parent == null) {
-                        mReaderWriterLock.EnterWriteLock();
-                        try {
-                            parent = CreateDirectoryRecursively(PathUtils.GetPathParent(path));
-                        } finally {
-                            mReaderWriterLock.ExitWriteLock();
-                        }
-                    }
-                    mReaderWriterLock.EnterWriteLock();
-                    try {
-                        DateTime objLastWriteDate = DateTime.Now;
-                        entry = new MyEntry(path, EntryType.File, objLastWriteDate, objLastWriteDate, 0, "", 0);
-                        parent.Childs.Add(entry.Name, entry);
-                    } finally {
-                        mReaderWriterLock.ExitWriteLock();
-                    }
-                }
-                mReaderWriterLock.EnterWriteLock();
-                try {
-                    if (settings != null && settings.Append) {
-                        entry.Content = ByteUtils.Concat(entry.Content, content);
-                    } else {
-                        entry.Content = content;
-                    }
-                    var lastWriteTime = DateTime.Now;
-                    if (lastWriteTime == entry.Modified) {
-                        lastWriteTime = entry.Modified.AddTicks(1);
-                    }
-                    entry.SetLastWritetime(lastWriteTime);
-                    result = Snapshot(entry);
-                } finally {
-                    mReaderWriterLock.ExitWriteLock();
-                }
-            } finally {
-                mReaderWriterLock.ExitUpgradeableReadLock();
-                MarkAsDirty();
-            }
-            return result!;
+            ValidateSaveTarget(path);
+            return SaveFileContent(path, StreamUtils.ReadBytes(stream), settings);
+        }
+        public override async Task<Entry> SaveFileAsync(string path, Stream stream, SaveFileSettings settings, CancellationToken cancellationToken = default) {
+            // read the input before taking the thread-affine filesystem lock
+            cancellationToken.ThrowIfCancellationRequested();
+            ValidateSaveTarget(path);
+            var content = await StreamUtils.ReadBytesAsync(stream, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return SaveFileContent(path, content, settings);
         }
         public override Entry CreateDirectory(string path) {
             if (IsReadonly) throw new InvalidOperationException("Unable to modify filesystem: filesystem is readonly");
@@ -377,6 +339,59 @@ namespace DProjects.Fs {
 
 
         //utils
+        // methods (private)
+        private void ValidateSaveTarget(string path) {
+            if (IsReadonly) throw new InvalidOperationException("Unable to modify filesystem: filesystem is readonly");
+            if (!ExistsDirectory(PathUtils.GetPathParent(path))) throw new Exception("Unable to modify filesystem: parent path not found");
+        }
+        private Entry SaveFileContent(string path, byte[] content, SaveFileSettings settings) {
+            MyEntry? entry = null;
+            Entry? result = null;
+            PathUtils.Validate(path);
+            mReaderWriterLock.EnterUpgradeableReadLock();
+            try {
+                entry = mEntry.GetEntry(path);
+                if (entry == null) {
+                    var parent = mEntry.GetEntry(PathUtils.GetPathParent(path));
+                    if (parent == null) {
+                        mReaderWriterLock.EnterWriteLock();
+                        try {
+                            parent = CreateDirectoryRecursively(PathUtils.GetPathParent(path));
+                        } finally {
+                            mReaderWriterLock.ExitWriteLock();
+                        }
+                    }
+                    mReaderWriterLock.EnterWriteLock();
+                    try {
+                        DateTime objLastWriteDate = DateTime.Now;
+                        entry = new MyEntry(path, EntryType.File, objLastWriteDate, objLastWriteDate, 0, "", 0);
+                        parent.Childs.Add(entry.Name, entry);
+                    } finally {
+                        mReaderWriterLock.ExitWriteLock();
+                    }
+                }
+                mReaderWriterLock.EnterWriteLock();
+                try {
+                    if (settings != null && settings.Append) {
+                        entry.Content = ByteUtils.Concat(entry.Content, content);
+                    } else {
+                        entry.Content = content;
+                    }
+                    var lastWriteTime = DateTime.Now;
+                    if (lastWriteTime == entry.Modified) {
+                        lastWriteTime = entry.Modified.AddTicks(1);
+                    }
+                    entry.SetLastWritetime(lastWriteTime);
+                    result = Snapshot(entry);
+                } finally {
+                    mReaderWriterLock.ExitWriteLock();
+                }
+            } finally {
+                mReaderWriterLock.ExitUpgradeableReadLock();
+                MarkAsDirty();
+            }
+            return result!;
+        }
         private static string CreateEtag(long length, DateTime modified) {
             return HashUtils.ToHashSHA1Hex(length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-" +
                 modified.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToLower();
