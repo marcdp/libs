@@ -27,28 +27,21 @@ namespace DProjects.Fs.Http {
             WriteOnly
         }
         public class Options {
-            public string FilesystemUrl { get; init; }
+
+            // props
+            public string FilesystemUrl { get; init; } = "";
             public string FilesystemPath { get; init; } = "/";
-            public string UrlPath { get; init; } = "";
-            public Modes Mode { get; init; }
+            public Modes Mode { get; init; } = Modes.ReadOnly;
             public string AuthorizationPolicy { get; init; } = "";
-            public bool AllowAnonymous { get; init; }
-            public bool AllowIfNotModifiedHeader { get; init; }
-            public bool AllowDefaultDocument { get; init; }
-            public Options() {
-                FilesystemUrl = "";
-                Mode = Modes.ReadOnly;
-                AllowAnonymous = false;
-                AllowDefaultDocument = false;
-                AllowIfNotModifiedHeader = true;
-            }
+            public bool AllowAnonymous { get; init; } = false;
+            public bool AllowIfNotModifiedHeader { get; init; } = true;
+            public bool AllowDefaultDocument { get; init; } = false;
+
+            // ctor
+            public Options() { }
             public Options(string path, string url) {
                 FilesystemPath = path;
                 FilesystemUrl = url;
-                Mode = Modes.ReadOnly;
-                AllowAnonymous = false;
-                AllowDefaultDocument = false;
-                AllowIfNotModifiedHeader = true;
             }
         }
          
@@ -56,17 +49,13 @@ namespace DProjects.Fs.Http {
         //variables
         private Options mOptions;
         private IFilesystem mFilesystem;
-        private readonly RequestDelegate mNext;
         private readonly string mFilesystemPath;
-        private readonly PathString mUrlPath;
 
 
         //constructor
         public FilesystemHttpMiddleware(RequestDelegate next, IFactoryByUrl<IFilesystem> fsFactory, Options options) {
-            mNext = next;
             mOptions = options;
             mFilesystemPath = PathUtils.NormalizeStrict(options.FilesystemPath);
-            mUrlPath = BuildUrlPath(options.UrlPath);
             mFilesystem = fsFactory.Create(options.FilesystemUrl);
         }
         public void Dispose() {
@@ -76,11 +65,6 @@ namespace DProjects.Fs.Http {
 
         //handle
         public async Task Invoke(HttpContext context, ILogger<IFilesystem> logger) {
-            //check path
-            if (!TryGetRelativePath(context.Request.Path, out var relativePath)) {
-                await mNext.Invoke(context);
-                return;
-            }
             //check auth
             if (!mOptions.AllowAnonymous) {
                 if (context.User.Identity == null || !context.User.Identity.IsAuthenticated) {
@@ -102,8 +86,9 @@ namespace DProjects.Fs.Http {
             try {
                 var cancellationToken = context.RequestAborted;
                 var method = context.Request.Method;
+                var relativePath = context.Request.Path.Value ?? "";
                 var path = BuildPath(relativePath);
-                context.Response.Headers.Append(FilesystemHttp.HEADER_FS_PATH_PREFIX, mUrlPath.Value ?? "");
+                context.Response.Headers.Append(FilesystemHttp.HEADER_FS_PATH_PREFIX, context.Request.PathBase.ToUriComponent());
                 var accept = context.Request.Headers[HttpUtils.HEADER_ACCEPT];
                 var ranges = context.Request.Headers[HttpUtils.HEADER_RANGE];
                 if (method.Equals("GET")) {
@@ -113,8 +98,9 @@ namespace DProjects.Fs.Http {
                         foreach (var defaultDocument in new string[] { "index.html" }) {
                             entry = await mFilesystem.GetEntryAsync(PathUtils.Combine(path, defaultDocument), cancellationToken);
                             if (entry != null) {
-                                if (context.Request.Path.HasValue && !context.Request.Path.Value!.EndsWith("/")) {
-                                    context.Response.Redirect(context.Request.Path.Value + "/");
+                                var publicPath = context.Request.PathBase.Add(context.Request.Path);
+                                if (publicPath.HasValue && !publicPath.Value!.EndsWith("/", StringComparison.Ordinal)) {
+                                    context.Response.Redirect(publicPath.ToUriComponent() + "/" + context.Request.QueryString.ToUriComponent());
                                     return;
                                 }
                                 break;
@@ -261,7 +247,7 @@ namespace DProjects.Fs.Http {
                     } else if (contentType != null && contentType.StartsWith(FilesystemHttp.MIMETYPE_FS_COPY)) {
                         //Copy
                         var copyRequest = await context.Request.ReadFromJsonAsync<DProjects.Fs.Http.FilesystemHttp.CopyRequest>(cancellationToken);
-                        var sourcePath = copyRequest == null ? null : BuildHttpPath(copyRequest.Source);
+                        var sourcePath = copyRequest == null ? null : BuildHttpPath(copyRequest.Source, context.Request.PathBase);
                         if (copyRequest != null && sourcePath != null && await mFilesystem.ExistsAsync(sourcePath, cancellationToken)) {
                             var settings = new CopySettings();
                             settings.IgnoreErrors = copyRequest.IgnoreErrors;
@@ -281,7 +267,7 @@ namespace DProjects.Fs.Http {
                     } else if (contentType != null && contentType.StartsWith(FilesystemHttp.MIMETYPE_FS_MOVE)) {
                         //Move
                         var moveRequest = await context.Request.ReadFromJsonAsync<DProjects.Fs.Http.FilesystemHttp.MoveRequest>(cancellationToken);
-                        var sourcePath = moveRequest == null ? null : BuildHttpPath(moveRequest.Source);
+                        var sourcePath = moveRequest == null ? null : BuildHttpPath(moveRequest.Source, context.Request.PathBase);
                         if (moveRequest != null && sourcePath != null && await mFilesystem.ExistsAsync(sourcePath, cancellationToken)) {
                             var settings = new MoveSettings();
                             settings.IgnoreErrors = moveRequest.IgnoreErrors;
@@ -298,7 +284,7 @@ namespace DProjects.Fs.Http {
                     } else if (contentType != null && contentType.StartsWith(FilesystemHttp.MIMETYPE_FS_SYNC)) {
                         //Sync
                         var syncRequest = await context.Request.ReadFromJsonAsync<DProjects.Fs.Http.FilesystemHttp.SyncRequest>(cancellationToken);
-                        var sourcePath = syncRequest == null ? null : BuildHttpPath(syncRequest.Source);
+                        var sourcePath = syncRequest == null ? null : BuildHttpPath(syncRequest.Source, context.Request.PathBase);
                         if (syncRequest != null && sourcePath != null && await mFilesystem.ExistsAsync(sourcePath, cancellationToken)) {
                             var syncSettings = new SyncSettings();
                             syncSettings.DestinationExcludes = syncRequest.DestinationExcludes;
@@ -440,34 +426,26 @@ namespace DProjects.Fs.Http {
             }
             return PathUtils.Uncombine(mFilesystemPath, filesystemPath, StringComparison.Ordinal);
         }
-        private static PathString BuildUrlPath(string path) {
-            //normalize root URL paths to the empty prefix used to handle all requests
-            if (path.Length == 0) return PathString.Empty;
-            string normalizedPath = PathUtils.NormalizeStrict(path);
-            return normalizedPath == "/" ? PathString.Empty : new PathString(normalizedPath);
-        }
-        private bool TryGetRelativePath(PathString path, out string relativePath) {
-            //match the configured URL path by complete path segments
-            if (!mUrlPath.HasValue) {
-                relativePath = path.Value ?? "";
-                return true;
-            }
-            if (path.StartsWithSegments(mUrlPath, out PathString remainingPath)) {
-                relativePath = remainingPath.Value ?? "";
-                return true;
-            }
-            relativePath = "";
-            return false;
-        }
-        private string BuildHttpPath(string path) {
-            //apply the same URL-prefix mapping to source paths supplied in request bodies
+        private string BuildHttpPath(string path, PathString pathBase) {
             if (string.IsNullOrEmpty(path) || !path.StartsWith("/", StringComparison.Ordinal)) {
                 throw new BadHttpRequestException("The source path must be an absolute HTTP path.", HttpUtils.HTTP_BAD_REQUEST);
             }
-            if (!TryGetRelativePath(new PathString(path), out string relativePath)) {
-                throw new BadHttpRequestException("The source path is outside the configured URL path.", HttpUtils.HTTP_BAD_REQUEST);
+
+            // decode only the mount segments so the filesystem path keeps its literal percent escapes
+            int prefixEnd = 0;
+            foreach (char character in pathBase.Value ?? "") {
+                if (character == '/') {
+                    prefixEnd = path.IndexOf('/', prefixEnd + 1);
+                    if (prefixEnd < 0) {
+                        prefixEnd = path.Length;
+                        break;
+                    }
+                }
             }
-            return BuildPath(relativePath);
+            if (PathString.FromUriComponent(path[..prefixEnd]) != pathBase) {
+                throw new BadHttpRequestException("The source path is outside the current HTTP mount.", HttpUtils.HTTP_BAD_REQUEST);
+            }
+            return BuildPath(path[prefixEnd..]);
         }
         private static string DecodePath(string path) {
             //decode nested escaping so encoded traversal segments cannot reach a filesystem provider

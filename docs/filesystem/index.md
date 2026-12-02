@@ -96,6 +96,30 @@ The `Url` property is a diagnostic identity, not necessarily a round-trippable c
 omit passwords, API keys, or access secrets while retaining safe identity and option data. Code must not assume `Url` can recreate authenticated
 storage.
 
+## Hosting an HTTP filesystem
+
+Mount `FilesystemHttpMiddleware` through the ASP.NET Core pipeline. Register an `IFactoryByUrl<IFilesystem>` for the providers you want to expose,
+then use `Map()` for a dedicated HTTP path. This example serves `/public` inside the provider at `/files`:
+
+```csharp
+var options = new FilesystemHttpMiddleware.Options("/public", "file:///data");
+app.Map("/files", branch => branch.UseMiddleware<FilesystemHttpMiddleware>(options));
+```
+
+For a filesystem served from the application root, register the middleware directly:
+
+```csharp
+app.UseMiddleware<FilesystemHttpMiddleware>(options);
+```
+
+`Options.UrlPath` has been removed. Move its value to the host's `Map()` call, or register directly if the old prefix was empty or `/`. The host
+passes the local URL path in `Request.Path` and the complete public prefix in `Request.PathBase`, including any upstream application path base.
+`FilesystemPath` still specifies the exposed directory inside the filesystem provider.
+
+The middleware uses `Request.PathBase` for the filesystem prefix header and preserves the full public path and query in default-document redirects.
+Copy, move, and sync requests continue to supply complete public HTTP source paths, such as `/files/report.txt`. The source must belong to the
+same mount as the destination.
+
 ## Verification
 
 `FilesystemTests` is the reusable provider contract. Local/temp, memory, ZIP, and XML run it in `DProjects.Fs.Test`; HTTP and S3 inherit it in their

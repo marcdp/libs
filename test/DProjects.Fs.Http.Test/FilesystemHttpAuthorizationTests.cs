@@ -1,10 +1,9 @@
 using System.Security.Claims;
 using DProjects.Factories;
 using DProjects.Utils;
-using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DProjects.Fs.Http.Test {
 
@@ -71,22 +70,21 @@ namespace DProjects.Fs.Http.Test {
         private static async Task<(int StatusCode, int FilesystemOperations, int NextCalls)> InvokeMiddlewareAsync(bool allowAnonymous,
             bool authenticated, string authorizationPolicy, bool policySucceeds, string path, string method, string? contentType = null) {
             // configure standard ASP.NET Core authorization with a resource-aware policy
-            await using var serviceProvider = CreateServiceProvider();
-            var filesystem = new CountingFilesystem();
-            var factory = new TestFilesystemFactory(filesystem);
+            using var filesystem = new CountingFilesystem();
+            await using var serviceProvider = CreateServiceProvider(filesystem);
             var nextCalls = 0;
-            RequestDelegate next = context => {
-                nextCalls++;
-                context.Response.StatusCode = HttpUtils.HTTP_NO_CONTENT;
-                return Task.CompletedTask;
-            };
             var options = new FilesystemHttpMiddleware.Options("/", "mem:") {
                 AllowAnonymous = allowAnonymous,
                 AuthorizationPolicy = authorizationPolicy,
-                Mode = FilesystemHttpMiddleware.Modes.ReadWrite,
-                UrlPath = PREFIX
+                Mode = FilesystemHttpMiddleware.Modes.ReadWrite
             };
-            using var middleware = new FilesystemHttpMiddleware(next, factory, options);
+            var app = new ApplicationBuilder(serviceProvider);
+            app.Map(PREFIX, branch => branch.UseMiddleware<FilesystemHttpMiddleware>(options));
+            app.Run(context => {
+                nextCalls++;
+                context.Response.StatusCode = HttpUtils.HTTP_NO_CONTENT;
+                return Task.CompletedTask;
+            });
 
             // create the request principal and context
             var claims = policySucceeds ? new[] { new Claim("permission", "allowed") } : [];
@@ -100,18 +98,19 @@ namespace DProjects.Fs.Http.Test {
             context.Request.ContentType = contentType;
 
             // invoke using services resolved from the standard dependency injection container
-            await middleware.Invoke(context, NullLogger<IFilesystem>.Instance);
+            await app.Build()(context);
             return (context.Response.StatusCode, filesystem.OperationCalls, nextCalls);
         }
-        private static ServiceProvider CreateServiceProvider() {
+        private static ServiceProvider CreateServiceProvider(IFilesystem filesystem) {
             // register a policy that verifies both the principal and HttpContext authorization resource
             var services = new ServiceCollection();
             services.AddLogging();
+            services.AddSingleton<IFactoryByUrl<IFilesystem>>(new TestFilesystemFactory(filesystem));
             services.AddAuthorization(options => {
                 options.AddPolicy(POLICY_NAME, policy => {
                     policy.RequireAuthenticatedUser();
                     policy.RequireAssertion(authorizationContext => authorizationContext.User.HasClaim("permission", "allowed")
-                        && authorizationContext.Resource is HttpContext httpContext && httpContext.Request.Path.StartsWithSegments(PREFIX));
+                        && authorizationContext.Resource is HttpContext httpContext && httpContext.Request.PathBase == PREFIX);
                 });
             });
             return services.BuildServiceProvider();
