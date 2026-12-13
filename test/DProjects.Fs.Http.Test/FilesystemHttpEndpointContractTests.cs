@@ -74,7 +74,6 @@ namespace DProjects.Fs.Http.Test {
             builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
             builder.Services.AddSingleton<IFactoryByUrl<IFilesystem>>(new FilesystemMemFactory());
             builder.Services.AddSingleton(new FilesystemHttpEndpoint.Options("/public", "mem:") {
-                AllowAnonymous = true,
                 Mode = FilesystemHttpEndpoint.Modes.ReadWrite
             });
             builder.Services.AddSingleton<FilesystemHttpEndpoint>();

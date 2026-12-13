@@ -42,15 +42,31 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal("mem:", positional.FilesystemUrl);
             Assert.All(new[] { defaults, positional }, options => {
                 Assert.Equal(Modes.ReadOnly, options.Mode);
-                Assert.Equal("", options.AuthorizationPolicy);
-                Assert.False(options.AllowAnonymous);
                 Assert.True(options.AllowIfNotModifiedHeader);
                 Assert.False(options.AllowDefaultDocument);
             });
             Assert.Throws<ArgumentException>(() => new FilesystemHttpEndpoint(factory, new("/../public", "mem:")));
             Assert.Throws<ArgumentOutOfRangeException>(() => new FilesystemHttpEndpoint(factory, new() { Mode = (Modes)int.MaxValue }));
-            Assert.Throws<ArgumentException>(() => new FilesystemHttpEndpoint(factory, new() { AllowAnonymous = true, AuthorizationPolicy = POLICY }));
             Assert.Empty(factory.Created);
+        }
+        [Fact]
+        public async Task MappingWithoutHostAuthorizationPermitsAnonymousAccess() {
+            var factory = new TestFilesystemFactory();
+            await using var app = CreateHost(factory, WritableOptions(), app => app.MapGroup("/files"));
+            await app.StartAsync(Token);
+
+            // inspect all six endpoints with a host that has no authorization configuration
+            var endpoints = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).ToArray();
+            Assert.Equal(6, endpoints.Length);
+            Assert.All(endpoints, endpoint => {
+                Assert.Null(endpoint.Metadata.GetMetadata<IAuthorizeData>());
+                Assert.Null(endpoint.Metadata.GetMetadata<AuthorizationPolicy>());
+                Assert.Null(endpoint.Metadata.GetMetadata<IAuthorizationRequirementData>());
+                Assert.Null(endpoint.Metadata.GetMetadata<IAllowAnonymous>());
+            });
+            using var client = app.GetTestClient();
+            using var response = await SendAsync(client, HttpMethod.Put, "/files/entry.txt", new StringContent("public"));
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         }
         [Fact]
         public async Task MapsRootAndPreservesMoreSpecificApplicationRoutes() {
@@ -85,7 +101,7 @@ namespace DProjects.Fs.Http.Test {
                 app.MapPost("/files/refresh", () => Results.NoContent());
                 return app;
             }, services => services.AddKeyedSingleton("mounted", (_, _) =>
-                new FilesystemHttpEndpoint(factory, new("/public", "mem:mounted") { AllowAnonymous = true })));
+                new FilesystemHttpEndpoint(factory, new("/public", "mem:mounted"))));
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
 
@@ -158,7 +174,7 @@ namespace DProjects.Fs.Http.Test {
             filesystem.CreateDirectory("/public" + folder);
             SaveText(filesystem, "/public" + folder + "/index.html", "default page");
             var options = new FilesystemHttpEndpoint.Options("/public", "mem:") {
-                AllowAnonymous = true, AllowDefaultDocument = true, Mode = Modes.ReadWrite
+                AllowDefaultDocument = true, Mode = Modes.ReadWrite
             };
             await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), options, app => {
                 if (!proxyStripsPathBase) {
@@ -348,7 +364,7 @@ namespace DProjects.Fs.Http.Test {
             SaveText(filesystem, "/index.html", "root");
             SaveText(filesystem, "/literal%20folder/index.html", "nested");
             await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem),
-                new("/", "mem:") { AllowAnonymous = true, AllowDefaultDocument = true }, MapNested);
+                new("/", "mem:") { AllowDefaultDocument = true }, MapNested);
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
             foreach (var (path, body) in new[] { (MOUNT, "root"), (MOUNT + "/literal%2520folder", "nested") }) {
@@ -368,7 +384,7 @@ namespace DProjects.Fs.Http.Test {
             var filesystem = new ProbeFilesystem();
             SaveText(filesystem, "/index.html", "root");
             await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem),
-                new("/", "mem:") { AllowAnonymous = true, AllowDefaultDocument = true }, app => {
+                new("/", "mem:") { AllowDefaultDocument = true }, app => {
                     app.UsePathBase("/gateway");
                     app.UseRouting();
                     return app;
@@ -389,7 +405,7 @@ namespace DProjects.Fs.Http.Test {
             var filesystem = new ProbeFilesystem();
             SaveText(filesystem, "/entry.txt", "original");
             filesystem.IsReadonly = providerReadonly;
-            await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), new("/", "mem:") { AllowAnonymous = true, Mode = mode });
+            await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), new("/", "mem:") { Mode = mode });
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
             using var options = await SendAsync(client, HttpMethod.Options, "/entry.txt");
@@ -409,7 +425,7 @@ namespace DProjects.Fs.Http.Test {
         public async Task WriteOnlyStillReturnsEntryInformationFromPermittedOperations() {
             var filesystem = new ProbeFilesystem();
             await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem),
-                new("/", "mem:") { AllowAnonymous = true, Mode = Modes.WriteOnly });
+                new("/", "mem:") { Mode = Modes.WriteOnly });
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
             const string path = "/entry.txt";
@@ -481,45 +497,40 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(0, Assert.Single(factory.Created).EntryCalls);
         }
         [Fact]
-        public async Task DefaultAuthorizationProtectsAllSixMethodsAndPreventsProviderAccess() {
+        public async Task HostGroupAuthorizationProtectsAllSixMethodsAndPreventsProviderAccess() {
             var factory = new TestFilesystemFactory();
-            await using var app = CreateHost(factory, new("/", "mem:"), configure: services => {
-                AddTestAuthorization(services, authorization => {
-                    authorization.DefaultPolicy = new AuthorizationPolicyBuilder().RequireAssertion(_ => true).Build();
-                });
-            });
+            await using var app = CreateHost(factory, WritableOptions(), app => app.MapGroup("/files").RequireAuthorization(),
+                services => AddTestAuthorization(services));
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
             foreach (var method in new[] { HttpMethod.Get, HttpMethod.Head, HttpMethod.Options, HttpMethod.Put, HttpMethod.Delete, HttpMethod.Patch }) {
-                using var rejected = await SendAsync(client, method, "/");
+                using var rejected = await SendAsync(client, method, "/files");
                 Assert.Equal(HttpStatusCode.Unauthorized, rejected.StatusCode);
                 Assert.Equal(0, Assert.Single(factory.Created).EntryCalls);
             }
-            using var authenticated = await SendAsync(client, HttpMethod.Get, "/", identity: "user");
+            using var authenticated = await SendAsync(client, HttpMethod.Get, "/files", identity: "user");
             Assert.Equal(HttpStatusCode.OK, authenticated.StatusCode);
         }
         [Fact]
-        public async Task NamedPoliciesApplyInAdditionToAuthentication() {
+        public async Task NamedHostPolicyForbidsAuthenticatedCallersWithoutPermission() {
             var factory = new TestFilesystemFactory();
-            await using var app = CreateHost(factory, new("/", "mem:") { AuthorizationPolicy = POLICY }, configure: services => {
-                AddTestAuthorization(services, authorization => authorization.AddPolicy(POLICY, policy =>
-                    policy.RequireAssertion(context => !context.User.Identities.Any(identity => identity.IsAuthenticated) ||
-                        context.User.HasClaim("permission", "writer"))));
-            });
+            await using var app = CreateHost(factory, WritableOptions(), app => app.MapGroup("/files").RequireAuthorization(POLICY),
+                services => AddTestAuthorization(services, authorization => authorization.AddPolicy(POLICY, policy =>
+                    policy.RequireAuthenticatedUser().RequireClaim("permission", "writer"))));
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
-            using var unauthorized = await SendAsync(client, HttpMethod.Get, "/");
-            Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
-            using var forbidden = await SendAsync(client, HttpMethod.Get, "/", identity: "reader");
-            Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
-            Assert.Equal(0, Assert.Single(factory.Created).EntryCalls);
-            using var authenticated = await SendAsync(client, HttpMethod.Get, "/", identity: "writer");
-            Assert.Equal(HttpStatusCode.OK, authenticated.StatusCode);
+            foreach (var method in new[] { HttpMethod.Get, HttpMethod.Head, HttpMethod.Options, HttpMethod.Put, HttpMethod.Delete, HttpMethod.Patch }) {
+                using var forbidden = await SendAsync(client, method, "/files", identity: "reader");
+                Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+                Assert.Equal(0, Assert.Single(factory.Created).EntryCalls);
+            }
+            using var allowed = await SendAsync(client, HttpMethod.Put, "/files/entry.txt", new StringContent("allowed"), identity: "writer");
+            Assert.Equal(HttpStatusCode.Created, allowed.StatusCode);
         }
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public async Task AnonymousOptionPreservesProtectedParentGroups(bool lateConvention) {
+        public async Task ChildMountInheritsProtectedParentGroup(bool lateConvention) {
             var factory = new TestFilesystemFactory();
             await using var app = CreateHost(factory, WritableOptions(), app => {
                 var parent = app.MapGroup("/private");
@@ -540,7 +551,7 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(HttpStatusCode.Created, allowed.StatusCode);
         }
         [Fact]
-        public async Task AnonymousOptionPreservesHostFallbackPolicy() {
+        public async Task MountWithoutGroupPolicyInheritsHostFallbackPolicy() {
             var factory = new TestFilesystemFactory();
             await using var app = CreateHost(factory, WritableOptions(), configure: services => AddTestAuthorization(services, authorization => {
                 authorization.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().RequireClaim("permission", "writer").Build();
@@ -558,13 +569,26 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(HttpStatusCode.Created, allowed.StatusCode);
         }
         [Fact]
+        public async Task HostCanExplicitlyAllowAnonymousAccess() {
+            var factory = new TestFilesystemFactory();
+            await using var app = CreateHost(factory, WritableOptions(),
+                app => app.MapGroup("/files").RequireAuthorization().MapGroup("/public").AllowAnonymous(),
+                services => AddTestAuthorization(services, authorization => {
+                    authorization.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build();
+                }));
+            await app.StartAsync(Token);
+            using var client = app.GetTestClient();
+            using var allowed = await SendAsync(client, HttpMethod.Put, "/files/public/entry.txt", new StringContent("public"));
+            Assert.Equal(HttpStatusCode.Created, allowed.StatusCode);
+        }
+        [Fact]
         public async Task EndpointInstancesActivateAndDisposeTheirOwnProviders() {
             var factory = new TestFilesystemFactory();
             await using (var app = CreateHost(factory, WritableOptions(), app => {
                 app.Services.GetRequiredKeyedService<FilesystemHttpEndpoint>("second").Map(app.MapGroup("/second"));
                 return app.MapGroup("/first");
             }, services => services.AddKeyedSingleton("second", (provider, _) =>
-                new FilesystemHttpEndpoint(provider.GetRequiredService<IFactoryByUrl<IFilesystem>>(), new("/", "mem:second") { AllowAnonymous = true })))) {
+                new FilesystemHttpEndpoint(provider.GetRequiredService<IFactoryByUrl<IFilesystem>>(), new("/", "mem:second"))))) {
                 await app.StartAsync(Token);
                 using var client = app.GetTestClient();
                 using var first = await SendAsync(client, HttpMethod.Put, "/first/owned.txt", new StringContent("first"));
@@ -609,14 +633,19 @@ namespace DProjects.Fs.Http.Test {
             Assert.True(filesystem.ReadToken.IsCancellationRequested);
             Assert.True(blocked.ReadToken.IsCancellationRequested);
         }
-        [Fact]
-        public async Task ProviderExceptionsReturnGenericErrors() {
-            var filesystem = new ProbeFilesystem { EntryError = new InvalidOperationException("private credential and path") };
+        [Theory]
+        [InlineData(false, HttpStatusCode.InternalServerError)]
+        [InlineData(true, HttpStatusCode.Unauthorized)]
+        public async Task ProviderExceptionsReturnGenericErrors(bool accessDenied, HttpStatusCode status) {
+            const string privateDetail = "private credential and path";
+            var filesystem = new ProbeFilesystem {
+                EntryError = accessDenied ? new UnauthorizedAccessException(privateDetail) : new InvalidOperationException(privateDetail)
+            };
             await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), WritableOptions());
             await app.StartAsync(Token);
             using var client = app.GetTestClient();
             using var response = await client.GetAsync("/entry.txt", Token);
-            Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+            Assert.Equal(status, response.StatusCode);
             Assert.DoesNotContain("private", await response.Content.ReadAsStringAsync(Token));
         }
         [Fact]
@@ -650,10 +679,7 @@ namespace DProjects.Fs.Http.Test {
                 app => {
                     app.MapOpenApi();
                     return app.MapGroup("/files");
-                }, services => {
-                    AddTestAuthorization(services);
-                    services.AddOpenApi();
-                });
+                }, services => services.AddOpenApi());
             await app.StartAsync(Token);
 
             // check both API Explorer and the document generated by a standalone ASP.NET Core host
@@ -670,7 +696,10 @@ namespace DProjects.Fs.Http.Test {
                 var value = operation.Value;
                 Assert.NotEmpty(value.GetProperty("summary").GetString()!);
                 Assert.Contains(FilesystemHttp.HEADER_FS_PATH_PREFIX, value.GetProperty("description").GetString());
-                Assert.True(value.GetProperty("responses").TryGetProperty("405", out _));
+                var responses = value.GetProperty("responses");
+                Assert.Contains("filesystem provider denied access", responses.GetProperty("401").GetProperty("description").GetString());
+                Assert.False(responses.TryGetProperty("403", out _));
+                Assert.True(responses.TryGetProperty("405", out _));
             });
             var get = path.GetProperty("get");
             string getDescription = get.GetProperty("description").GetString()!;
@@ -724,7 +753,7 @@ namespace DProjects.Fs.Http.Test {
             return app.MapGroup("/shares").MapGroup("/team files");
         }
         private static FilesystemHttpEndpoint.Options WritableOptions(string path = "/") {
-            return new(path, "mem:") { AllowAnonymous = true, Mode = Modes.ReadWrite };
+            return new(path, "mem:") { Mode = Modes.ReadWrite };
         }
         private static void AddTestAuthorization(IServiceCollection services, Action<AuthorizationOptions>? configure = null) {
             services.AddAuthentication("test").AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>("test", _ => { });

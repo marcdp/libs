@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -8,8 +7,6 @@ using System.Threading.Tasks;
 using DProjects.Factories;
 using DProjects.Fs.Extensions;
 using DProjects.Utils;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Authorization.Infrastructure;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
@@ -21,7 +18,7 @@ using Microsoft.Net.Http.Headers;
 
 namespace DProjects.Fs.Http {
 
-    public sealed class FilesystemHttpEndpoint : IDisposable {
+    public class FilesystemHttpEndpoint : IDisposable {
 
         public enum Modes {
             ReadWrite,
@@ -29,14 +26,12 @@ namespace DProjects.Fs.Http {
             WriteOnly
         }
 
-        public sealed class Options {
+        public class Options {
 
             // props
             public string FilesystemUrl { get; init; } = "";
             public string FilesystemPath { get; init; } = "/";
             public Modes Mode { get; init; } = Modes.ReadOnly;
-            public string AuthorizationPolicy { get; init; } = "";
-            public bool AllowAnonymous { get; init; } = false;
             public bool AllowIfNotModifiedHeader { get; init; } = true;
             public bool AllowDefaultDocument { get; init; } = false;
 
@@ -74,9 +69,6 @@ namespace DProjects.Fs.Http {
             ArgumentNullException.ThrowIfNull(options.FilesystemUrl);
             if (!Enum.IsDefined(options.Mode)) {
                 throw new ArgumentOutOfRangeException(nameof(options), "Invalid filesystem endpoint mode.");
-            }
-            if (options.AllowAnonymous && !string.IsNullOrWhiteSpace(options.AuthorizationPolicy)) {
-                throw new ArgumentException("An anonymous filesystem endpoint cannot specify an authorization policy.", nameof(options));
             }
             mOptions = options;
             mFilesystemPath = PathUtils.NormalizeStrict(options.FilesystemPath);
@@ -146,23 +138,17 @@ namespace DProjects.Fs.Http {
         }
 
         // methods (private)
-        private RouteHandlerBuilder Describe(RouteHandlerBuilder route, string summary, string description) {
+        private static RouteHandlerBuilder Describe(RouteHandlerBuilder route, string summary, string description) {
             // keep request media types in descriptions because Accepts also affects route matching
-            route.WithTags("Filesystem").WithSummary(summary)
+            return route.WithTags("Filesystem").WithSummary(summary)
                 .WithDescription($"{description} {MOUNT_DESCRIPTION} Disabled read or write operations return 405.")
                 .Produces(StatusCodes.Status400BadRequest)
-                .Produces(StatusCodes.Status401Unauthorized)
-                .Produces(StatusCodes.Status403Forbidden)
+                .WithMetadata(new ProducesResponseTypeAttribute(StatusCodes.Status401Unauthorized) {
+                    Description = "The filesystem provider denied access to the operation."
+                })
                 .Produces(StatusCodes.Status404NotFound)
                 .Produces(StatusCodes.Status405MethodNotAllowed)
                 .Produces(StatusCodes.Status500InternalServerError);
-            if (!mOptions.AllowAnonymous) {
-                // add the authentication requirement without suppressing a host group's default policy
-                string policy = mOptions.AuthorizationPolicy;
-                route.RequireAuthorization(string.IsNullOrWhiteSpace(policy) ? [] : [policy])
-                    .WithMetadata(new AuthenticatedUserRequirement());
-            }
-            return route;
         }
         private async Task HandleAsync(HttpContext context, string? filesystemPath, Func<HttpContext, RequestPaths, Task> operation) {
             try {
@@ -573,13 +559,5 @@ namespace DProjects.Fs.Http {
         }
 
         private readonly record struct RequestPaths(string ProviderPath, string RelativePath, PathString Mount, string MountUri);
-
-        private sealed class AuthenticatedUserRequirement : IAuthorizationRequirementData {
-
-            // methods
-            public IEnumerable<IAuthorizationRequirement> GetRequirements() {
-                yield return new DenyAnonymousAuthorizationRequirement();
-            }
-        }
     }
 }

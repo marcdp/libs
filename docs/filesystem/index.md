@@ -103,6 +103,9 @@ storage.
 Register the filesystem URL factory and the endpoint as a singleton. The endpoint creates one filesystem from `FilesystemUrl` when the host resolves
 the singleton and disposes it when the host shuts down. The first positional option is the provider directory to expose.
 
+The hosting application controls all authentication and authorization. Mapping the endpoint without an applicable host policy permits anonymous
+access. The example uses a named policy to protect the mounted filesystem.
+
 ```csharp
 using DProjects.Factories;
 using DProjects.Fs;
@@ -113,34 +116,45 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddFactoryByUrl<IFilesystem>(cfg => cfg.AddFactoriesFromAssembly<DProjects.Fs.Assembly>());
 builder.Services.AddSingleton(new FilesystemHttpEndpoint.Options("/public", "file:///data") {
     Mode = FilesystemHttpEndpoint.Modes.ReadOnly,
-    AuthorizationPolicy = "FilesAccess",
     AllowDefaultDocument = true
 });
 builder.Services.AddSingleton<FilesystemHttpEndpoint>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie();
 builder.Services.AddAuthorization(options => {
-    options.AddPolicy("FilesAccess", policy => policy.RequireClaim("scope", "files"));
+    options.AddPolicy("FilesAccess", policy => policy.RequireAuthenticatedUser().RequireClaim("scope", "files"));
 });
 
 var app = builder.Build();
 app.UseAuthentication();
 app.UseAuthorization();
-app.Services.GetRequiredService<FilesystemHttpEndpoint>().Map(app);
+var endpoint = app.Services.GetRequiredService<FilesystemHttpEndpoint>();
+endpoint.Map(app.MapGroup("/files").RequireAuthorization("FilesAccess"));
 app.Run();
 ```
 
-To mount the filesystem under a group, pass the group to `Map`. More specific application endpoints can share the same application.
+To use the host's default authorization policy, call `RequireAuthorization()` on the route group. Use `AllowAnonymous()` when the host intends
+to make a group public. These are alternative mappings for the endpoint.
 
 ```csharp
-var files = app.MapGroup("/shares").MapGroup("/files");
-app.Services.GetRequiredService<FilesystemHttpEndpoint>().Map(files);
+endpoint.Map(app.MapGroup("/files").RequireAuthorization());
 ```
 
-The default configuration requires an authenticated user, even when the host's default policy permits anonymous users. A named
-`AuthorizationPolicy` adds its requirements. With `AllowAnonymous = true` and an empty policy, the endpoint contributes no authorization
-requirement. Parent route-group authorization still applies, as does the host fallback policy when ASP.NET Core selects it. Combining anonymous
-access with a named endpoint policy is a configuration error. The host supplies authentication schemes, policy definitions, and challenge and
-forbid behavior. Use separate singleton endpoint instances when mounts need independent providers or configuration.
+```csharp
+endpoint.Map(app.MapGroup("/public").AllowAnonymous());
+```
+
+A fallback policy can protect every route without explicit authorization metadata. Configure it before building the app. A filesystem mapped
+directly on the app or on a group without explicit authorization metadata is subject to that policy.
+
+```csharp
+using Microsoft.AspNetCore.Authorization;
+
+builder.Services.AddAuthorizationBuilder().SetFallbackPolicy(
+    new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+```
+
+The host supplies authentication schemes, handlers, policy definitions, and challenge and forbid behavior. Parent-group metadata and fallback
+policies compose according to ASP.NET Core rules. Use separate singleton endpoint instances when mounts need independent providers or configuration.
 
 The same filesystem HTTP protocol works with the existing .NET and JavaScript clients. The catch-all route accepts nested paths and both forms
 of a group root. Responses include `X-DPROJECTS-FS-PATH-PREFIX` with the complete public mount, including any upstream `PathBase`. Entry JSON paths
@@ -153,7 +167,8 @@ This comes from the client's existing comparison between the escaped base URL an
 ASP.NET Core routing returns `405 Method Not Allowed` when the path matches but no endpoint handles the method. More specific application routes
 and filesystem mounts can coexist with a root filesystem endpoint. Mutation requests also return `405` when the endpoint or provider is read-only.
 
-`WriteOnly` blocks GET and HEAD. It restricts HTTP operations and provides no confidentiality guarantee or secure upload-only storage model.
+Filesystem access modes restrict HTTP operations independently of the caller's authorization. Set host authorization separately for private mounts.
+`WriteOnly` blocks GET and HEAD. It provides no confidentiality guarantee or secure upload-only storage model.
 OPTIONS can disclose whether an entry exists, and mutation operations can inspect existing entries. PUT can distinguish creation from replacement
 and return entry metadata.
 
@@ -176,8 +191,9 @@ values, newline-delimited entry objects, a metadata dictionary, a boolean, or an
 transfer response. The default document omits schemas for these mixed responses. PUT and PATCH request bodies, vendor media types, and protocol
 headers are described in prose. Structured content-type restrictions on the route would change request matching.
 
-The host owns document names, publication, grouping, and security schemes. Host transformers can describe request and response variants by media
-type and add structured protocol headers and examples.
+The endpoint documents `401` when a filesystem provider throws `UnauthorizedAccessException`. The host documents policy challenges, forbids,
+and security schemes for its own authorization configuration. The host also owns document names, publication, and grouping. Host transformers
+can describe request and response variants by media type and add structured protocol headers and examples.
 
 ### Middleware hosting
 
