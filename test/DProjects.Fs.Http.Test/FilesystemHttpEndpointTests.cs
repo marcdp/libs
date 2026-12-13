@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
@@ -71,6 +72,43 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(HttpStatusCode.MethodNotAllowed, post.StatusCode);
         }
         [Fact]
+        public async Task AGroupMountTakesPrecedenceOverAnIndependentRootFilesystem() {
+            var root = new ProbeFilesystem();
+            root.CreateDirectory("/files");
+            SaveText(root, "/files/report.txt", "root provider");
+            var mounted = new ProbeFilesystem();
+            mounted.CreateDirectory("/public");
+            SaveText(mounted, "/public/report.txt", "mounted provider");
+            var factory = new TestFilesystemFactory(url => url == "mem:mounted" ? mounted : root);
+            await using var app = CreateHost(factory, WritableOptions(), app => {
+                app.Services.GetRequiredKeyedService<FilesystemHttpEndpoint>("mounted").Map(app.MapGroup("/files"));
+                app.MapPost("/files/refresh", () => Results.NoContent());
+                return app;
+            }, services => services.AddKeyedSingleton("mounted", (_, _) =>
+                new FilesystemHttpEndpoint(factory, new("/public", "mem:mounted") { AllowAnonymous = true })));
+            await app.StartAsync(Token);
+            using var client = app.GetTestClient();
+
+            // the group owns its matching paths while the root still serves unrelated paths
+            using var groupEntry = await SendAsync(client, HttpMethod.Get, "/FILES/report.txt", accept: FilesystemHttp.MIMETYPE_FS_ENTRY);
+            Assert.Equal("/FILES", Prefix(groupEntry));
+            Assert.Equal("/report.txt", (await ReadEntryAsync(groupEntry)).Path);
+            Assert.Equal("mounted provider", await client.GetStringAsync("/files/report.txt", Token));
+            using var rootEntry = await SendAsync(client, HttpMethod.Get, "/", accept: FilesystemHttp.MIMETYPE_FS_ENTRY);
+            Assert.Equal("", Prefix(rootEntry));
+            Assert.Equal("/", (await ReadEntryAsync(rootEntry)).Path);
+            using var blockedWrite = await SendAsync(client, HttpMethod.Put, "/files/report.txt", new StringContent("blocked"));
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, blockedWrite.StatusCode);
+            Assert.Equal("root provider".Length, root.GetEntry("/files/report.txt")?.Length);
+
+            // unsupported methods use native routing and explicit app endpoints can handle them
+            using var unsupported = await SendAsync(client, HttpMethod.Post, "/files/report.txt");
+            Assert.Equal(HttpStatusCode.MethodNotAllowed, unsupported.StatusCode);
+            Assert.False(unsupported.Headers.Contains(FilesystemHttp.HEADER_FS_PATH_PREFIX));
+            using var refresh = await SendAsync(client, HttpMethod.Post, "/files/refresh");
+            Assert.Equal(HttpStatusCode.NoContent, refresh.StatusCode);
+        }
+        [Fact]
         public async Task ResolvesNestedMountsAndUsesProviderRelativeEntryPaths() {
             var filesystem = new ProbeFilesystem();
             filesystem.CreateDirectory("/public");
@@ -105,6 +143,108 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(HttpStatusCode.NotFound, outside.StatusCode);
             Assert.NotNull(filesystem.GetEntry("/public/nested/literal%20name.txt"));
         }
+        [Theory]
+        [InlineData(false, "/SHARES/CAF%C3%89%21")]
+        [InlineData(false, "/shares/caf%c3%a9!")]
+        [InlineData(true, "/SHARES/CAF%C3%89%21")]
+        [InlineData(true, "/shares/caf%c3%a9!")]
+        public async Task UnicodeMountsKeepThePublicPrefixWhenTheProxyStripsPathBase(bool proxyStripsPathBase, string rawGroup) {
+            const string pathBase = "/préfixe";
+            const string escapedBase = "/pr%C3%A9fixe";
+            const string folder = "/雪%20 folder";
+            const string escapedFolder = "/%E9%9B%AA%2520%20folder";
+            const string query = "?next=one%2Ftwo&next=three";
+            var filesystem = new ProbeFilesystem();
+            filesystem.CreateDirectory("/public" + folder);
+            SaveText(filesystem, "/public" + folder + "/index.html", "default page");
+            var options = new FilesystemHttpEndpoint.Options("/public", "mem:") {
+                AllowAnonymous = true, AllowDefaultDocument = true, Mode = Modes.ReadWrite
+            };
+            await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), options, app => {
+                if (!proxyStripsPathBase) {
+                    app.UsePathBase(pathBase);
+                }
+                app.UseRouting();
+                return app.MapGroup("/shares").MapGroup("/Café!");
+            });
+            await app.StartAsync(Token);
+
+            // control the raw target separately from the decoded path that is matched by routing
+            var server = app.GetTestServer();
+            string publicPrefix = escapedBase + rawGroup;
+            string targetPrefix = proxyStripsPathBase ? rawGroup : publicPrefix;
+            foreach (string suffix in new[] { "", "/", escapedFolder, escapedFolder + "/" }) {
+                string rawPath = targetPrefix + suffix;
+                var response = await server.SendAsync(context => {
+                    context.Features.GetRequiredFeature<IHttpRequestFeature>().RawTarget = rawPath + query;
+                    context.Request.Path = PathString.FromUriComponent(rawPath);
+                    context.Request.PathBase = proxyStripsPathBase ? pathBase : "";
+                    context.Request.QueryString = new QueryString(query);
+                    if (suffix == "" || suffix == "/") {
+                        context.Request.Headers.Accept = FilesystemHttp.MIMETYPE_FS_ENTRY;
+                    }
+                }, Token);
+                Assert.Equal(publicPrefix, response.Response.Headers[FilesystemHttp.HEADER_FS_PATH_PREFIX].ToString());
+                using var reader = new StreamReader(response.Response.Body);
+                if (suffix == escapedFolder) {
+                    Assert.Equal(StatusCodes.Status302Found, response.Response.StatusCode);
+                    Assert.Equal(publicPrefix + escapedFolder + "/" + query, response.Response.Headers.Location.ToString());
+                } else {
+                    Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+                    string body = await reader.ReadToEndAsync(Token);
+                    if (suffix == escapedFolder + "/") {
+                        Assert.Equal("default page", body);
+                    } else {
+                        using var entry = JsonDocument.Parse(body);
+                        Assert.Equal("/", entry.RootElement.GetProperty("path").GetString());
+                        Assert.Equal("directory", entry.RootElement.GetProperty("type").GetString());
+                    }
+                }
+            }
+
+            // resolve a public source path with different casing and escaping behind either kind of proxy
+            byte[] copy = JsonSerializer.SerializeToUtf8Bytes(new FilesystemHttp.CopyRequest {
+                Source = escapedBase + "/shares/caf%C3%A9!" + folder + "/index.html"
+            });
+            using var requestBody = new MemoryStream(copy);
+            var transfer = await server.SendAsync(context => {
+                string target = targetPrefix + "/copied.html";
+                context.Features.GetRequiredFeature<IHttpRequestFeature>().RawTarget = target;
+                context.Request.Path = PathString.FromUriComponent(target);
+                context.Request.PathBase = proxyStripsPathBase ? pathBase : "";
+                context.Request.Method = HttpMethods.Put;
+                context.Request.ContentType = FilesystemHttp.MIMETYPE_FS_COPY;
+                context.Request.ContentLength = copy.Length;
+                context.Request.Body = requestBody;
+            }, Token);
+            Assert.Equal(StatusCodes.Status201Created, transfer.Response.StatusCode);
+            Assert.Equal(publicPrefix, transfer.Response.Headers[FilesystemHttp.HEADER_FS_PATH_PREFIX].ToString());
+            using var transferBody = new StreamReader(transfer.Response.Body);
+            Assert.Empty(await transferBody.ReadToEndAsync(Token));
+            using var copied = new StreamReader(filesystem.LoadReadStream("/public/copied.html", new()));
+            Assert.Equal("default page", await copied.ReadToEndAsync(Token));
+        }
+        [Fact]
+        public async Task StrippedPathBaseDoesNotTakeItsSpellingFromAFileInARepeatedRouteGroup() {
+            const string rawGroup = "/caf%C3%A9%21";
+            const string rawTarget = rawGroup + "/caf%C3%A9!";
+            var filesystem = new ProbeFilesystem();
+            SaveText(filesystem, "/café!", "file");
+            await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), WritableOptions(), app => app.MapGroup("/Café!"));
+            await app.StartAsync(Token);
+
+            // the stripped prefix, group, and filename decode to the same segment
+            var response = await app.GetTestServer().SendAsync(context => {
+                context.Request.PathBase = "/Café!";
+                context.Request.Path = PathString.FromUriComponent(rawTarget);
+                context.Features.GetRequiredFeature<IHttpRequestFeature>().RawTarget = rawTarget;
+                context.Request.Headers.Accept = FilesystemHttp.MIMETYPE_FS_ENTRY;
+            }, Token);
+            Assert.Equal(StatusCodes.Status200OK, response.Response.StatusCode);
+            using var reader = new StreamReader(response.Response.Body);
+            Assert.Equal("/café!", EntryDTO.FromJson(await reader.ReadToEndAsync(Token)).Path);
+            Assert.Equal("/Caf%C3%A9!" + rawGroup, response.Response.Headers[FilesystemHttp.HEADER_FS_PATH_PREFIX].ToString());
+        }
         [Fact]
         public async Task PreservesMetadataCapabilityAndMethodDiscovery() {
             var filesystem = new ProbeFilesystem();
@@ -132,6 +272,7 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(FilesystemHttp.MIMETYPE_FS_METADATA, metadata.Content.Headers.ContentType?.MediaType);
             Assert.Equal("test", JsonSerializer.Deserialize<Dictionary<string, string>>(await metadata.Content.ReadAsStringAsync(Token))?["scope"]);
             using var capability = await SendAsync(client, HttpMethod.Get, path + "?feature=Metadata", accept: FilesystemHttp.MIMETYPE_FS_SUPPORTS);
+            Assert.Null(capability.Content.Headers.ContentType);
             Assert.True(JsonSerializer.Deserialize<bool>(await capability.Content.ReadAsStringAsync(Token)));
             using var invalidFeature = await SendAsync(client, HttpMethod.Get, path + "?feature=invalid", accept: FilesystemHttp.MIMETYPE_FS_SUPPORTS);
             Assert.Equal(HttpStatusCode.BadRequest, invalidFeature.StatusCode);
@@ -173,6 +314,13 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(status, response.StatusCode);
             Assert.Equal(expected, await response.Content.ReadAsStringAsync(Token));
             Assert.Equal(contentRange, response.Content.Headers.ContentRange?.ToString());
+            if (status == HttpStatusCode.PartialContent) {
+                var interval = response.Content.Headers.ContentRange!;
+                Assert.Equal(interval.From, filesystem.ReadSettings?.Offset);
+                Assert.Equal(interval.To - interval.From + 1, filesystem.ReadSettings?.Length);
+            } else if (status == HttpStatusCode.RequestedRangeNotSatisfiable) {
+                Assert.Null(filesystem.ReadSettings);
+            }
         }
         [Fact]
         public async Task AppliesConditionalRequestsUsingUtcSecondPrecision() {
@@ -256,6 +404,45 @@ namespace DProjects.Fs.Http.Test {
                 using var upload = await SendAsync(client, HttpMethod.Put, "/entry.txt", new StringContent("replacement"));
                 Assert.Equal(HttpStatusCode.OK, upload.StatusCode);
             }
+        }
+        [Fact]
+        public async Task WriteOnlyStillReturnsEntryInformationFromPermittedOperations() {
+            var filesystem = new ProbeFilesystem();
+            await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem),
+                new("/", "mem:") { AllowAnonymous = true, Mode = Modes.WriteOnly });
+            await app.StartAsync(Token);
+            using var client = app.GetTestClient();
+            const string path = "/entry.txt";
+
+            // OPTIONS discloses existence and PUT distinguishes creation from replacement
+            using var missing = await SendAsync(client, HttpMethod.Options, path);
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+            using var created = await SendAsync(client, HttpMethod.Put, path, new ByteArrayContent([1]));
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            using var replaced = await SendAsync(client, HttpMethod.Put, path, new ByteArrayContent([2, 3]));
+            Assert.Equal(HttpStatusCode.OK, replaced.StatusCode);
+            Assert.Equal(FilesystemHttp.MIMETYPE_FS_ENTRY, replaced.Content.Headers.ContentType?.MediaType);
+            using var entry = JsonDocument.Parse(await replaced.Content.ReadAsStringAsync(Token));
+            Assert.Equal(path, entry.RootElement.GetProperty("path").GetString());
+            Assert.Equal("file", entry.RootElement.GetProperty("type").GetString());
+            Assert.Equal(2, entry.RootElement.GetProperty("length").GetInt64());
+            using var existing = await SendAsync(client, HttpMethod.Options, path);
+            Assert.Equal(HttpStatusCode.NoContent, existing.StatusCode);
+        }
+        [Theory]
+        [InlineData("PATCH", FilesystemHttp.MIMETYPE_FS_ENTRY, HttpStatusCode.BadRequest)]
+        [InlineData("PATCH", "text/plain", HttpStatusCode.UnsupportedMediaType)]
+        [InlineData("PUT", FilesystemHttp.MIMETYPE_FS_COPY, HttpStatusCode.BadRequest)]
+        public async Task RejectsInvalidJsonOrUnsupportedMediaTypesBeforeMutation(string method, string mediaType, HttpStatusCode status) {
+            var filesystem = new ProbeFilesystem();
+            SaveText(filesystem, "/entry.txt", "original");
+            await using var app = CreateHost(new TestFilesystemFactory(_ => filesystem), WritableOptions());
+            await app.StartAsync(Token);
+            using var client = app.GetTestClient();
+            using var invalid = await SendAsync(client, new HttpMethod(method), "/entry.txt", new StringContent("{private", Encoding.UTF8, mediaType));
+            Assert.Equal(status, invalid.StatusCode);
+            Assert.DoesNotContain("private", await invalid.Content.ReadAsStringAsync(Token));
+            Assert.Equal("original", await client.GetStringAsync("/entry.txt", Token));
         }
         [Theory]
         [InlineData(FilesystemHttp.MIMETYPE_FS_COPY)]
@@ -353,6 +540,24 @@ namespace DProjects.Fs.Http.Test {
             Assert.Equal(HttpStatusCode.Created, allowed.StatusCode);
         }
         [Fact]
+        public async Task AnonymousOptionPreservesHostFallbackPolicy() {
+            var factory = new TestFilesystemFactory();
+            await using var app = CreateHost(factory, WritableOptions(), configure: services => AddTestAuthorization(services, authorization => {
+                authorization.FallbackPolicy = new AuthorizationPolicyBuilder().RequireAuthenticatedUser().RequireClaim("permission", "writer").Build();
+            }));
+            await app.StartAsync(Token);
+            using var client = app.GetTestClient();
+
+            // exercise the host's challenge and forbid responses before any provider operation
+            using var challenge = await SendAsync(client, HttpMethod.Put, "/entry.txt", new StringContent("blocked"));
+            Assert.Equal(HttpStatusCode.Unauthorized, challenge.StatusCode);
+            using var forbid = await SendAsync(client, HttpMethod.Put, "/entry.txt", new StringContent("blocked"), identity: "reader");
+            Assert.Equal(HttpStatusCode.Forbidden, forbid.StatusCode);
+            Assert.Equal(0, Assert.Single(factory.Created).EntryCalls);
+            using var allowed = await SendAsync(client, HttpMethod.Put, "/entry.txt", new StringContent("allowed"), identity: "writer");
+            Assert.Equal(HttpStatusCode.Created, allowed.StatusCode);
+        }
+        [Fact]
         public async Task EndpointInstancesActivateAndDisposeTheirOwnProviders() {
             var factory = new TestFilesystemFactory();
             await using (var app = CreateHost(factory, WritableOptions(), app => {
@@ -371,6 +576,14 @@ namespace DProjects.Fs.Http.Test {
             }
             Assert.Equal(2, factory.Created.Count);
             Assert.All(factory.Created, provider => Assert.Equal(1, provider.DisposeCalls));
+        }
+        [Fact]
+        public void DisposingAnEndpointTwiceDisposesTheProviderOnce() {
+            var factory = new TestFilesystemFactory();
+            using var endpoint = new FilesystemHttpEndpoint(factory, WritableOptions());
+            endpoint.Dispose();
+            endpoint.Dispose();
+            Assert.Equal(1, Assert.Single(factory.Created).DisposeCalls);
         }
         [Fact]
         public async Task DownloadsDisposeNonSeekableStreamsAndPropagateCancellation() {
@@ -459,8 +672,36 @@ namespace DProjects.Fs.Http.Test {
                 Assert.Contains(FilesystemHttp.HEADER_FS_PATH_PREFIX, value.GetProperty("description").GetString());
                 Assert.True(value.GetProperty("responses").TryGetProperty("405", out _));
             });
-            Assert.Contains(FilesystemHttp.MIMETYPE_FS_APPEND, path.GetProperty("put").GetProperty("description").GetString());
-            Assert.True(path.GetProperty("get").GetProperty("responses").GetProperty("206").GetProperty("content").TryGetProperty("application/octet-stream", out _));
+            var get = path.GetProperty("get");
+            string getDescription = get.GetProperty("description").GetString()!;
+            Assert.Contains("one entry JSON object per line", getDescription);
+            Assert.Contains("JSON boolean without a response Content-Type", getDescription);
+            Assert.Contains("`file` or `directory`", getDescription);
+            var getResponses = get.GetProperty("responses");
+            var full = getResponses.GetProperty("200");
+            Assert.Contains("newline-delimited entry JSON", full.GetProperty("description").GetString());
+            Assert.False(full.TryGetProperty("content", out _));
+            Assert.False(getResponses.GetProperty("304").TryGetProperty("content", out _));
+            Assert.True(getResponses.TryGetProperty("416", out _));
+            var binary = getResponses.GetProperty("206").GetProperty("content").GetProperty("application/octet-stream").GetProperty("schema");
+            if (binary.TryGetProperty("$ref", out var reference)) {
+                string schemaName = reference.GetString()!.Split('/')[^1];
+                binary = document.RootElement.GetProperty("components").GetProperty("schemas").GetProperty(schemaName);
+            }
+            Assert.Equal("string", binary.GetProperty("type").GetString());
+            Assert.Equal("binary", binary.GetProperty("format").GetString());
+
+            var put = path.GetProperty("put");
+            string putDescription = put.GetProperty("description").GetString()!;
+            Assert.Contains(FilesystemHttp.MIMETYPE_FS_APPEND + " also carries raw bytes", putDescription);
+            Assert.Contains(FilesystemHttp.MIMETYPE_FS_ENTRY, putDescription);
+            Assert.False(put.TryGetProperty("requestBody", out _));
+            foreach (string status in new[] { "200", "201" }) {
+                var response = put.GetProperty("responses").GetProperty(status);
+                Assert.Contains("empty transfer response", response.GetProperty("description").GetString());
+                Assert.False(response.TryGetProperty("content", out _));
+            }
+            Assert.False(path.GetProperty("patch").TryGetProperty("requestBody", out _));
         }
 
         // methods (private)
@@ -537,6 +778,7 @@ namespace DProjects.Fs.Http.Test {
             public Exception? EntryError { get; init; }
             public Func<Stream>? OpenStream { get; set; }
             public CancellationToken ReadToken { get; private set; }
+            public LoadReadStreamSettings? ReadSettings { get; private set; }
 
             // methods
             public override Entry? GetEntry(string path) {
@@ -549,6 +791,7 @@ namespace DProjects.Fs.Http.Test {
             }
             Task<Stream> IFilesystemAsync.LoadReadStreamAsync(string path, LoadReadStreamSettings settings, CancellationToken cancellationToken) {
                 ReadToken = cancellationToken;
+                ReadSettings = settings;
                 return OpenStream == null ? base.LoadReadStreamAsync(path, settings, cancellationToken) : Task.FromResult(OpenStream());
             }
         }

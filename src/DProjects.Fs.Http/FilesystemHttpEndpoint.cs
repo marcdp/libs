@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Authorization.Infrastructure;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -52,6 +53,8 @@ namespace DProjects.Fs.Http {
         private const string BINARY = "application/octet-stream";
         private const string MOUNT_DESCRIPTION = "The catch-all path is relative to the exposed filesystem root. " +
             "X-DPROJECTS-FS-PATH-PREFIX identifies the complete public mount, including any upstream path base.";
+        private const string ENTRY_DESCRIPTION = "Entry JSON uses path, length, created, modified, type, etag, and flags. " +
+            "The type value is `file` or `directory`.";
 
         // vars
         private readonly Options mOptions;
@@ -89,12 +92,15 @@ namespace DProjects.Fs.Http {
             Describe(endpoints.MapGet(ROUTE, (HttpContext context, string? filesystemPath) => HandleAsync(context, filesystemPath, GetAsync)),
                 "Read filesystem content or information",
                 $"GET streams file content using the file's media type. Set Accept to {FilesystemHttp.MIMETYPE_FS_ENTRY} for entry JSON, " +
-                $"{FilesystemHttp.MIMETYPE_FS_ENTRIES} for newline-delimited entry JSON (mode and pattern query options), " +
-                $"{FilesystemHttp.MIMETYPE_FS_METADATA} for metadata, or {FilesystemHttp.MIMETYPE_FS_SUPPORTS} for a boolean capability check " +
-                "(feature query option). Downloads support a single byte Range with Content-Range, and If-Modified-Since with Last-Modified and " +
-                "Cache-Control: no-cache. Optional index.html serving redirects directory URLs to a trailing slash.")
-                .Produces(StatusCodes.Status200OK, typeof(object), BINARY, FilesystemHttp.MIMETYPE_FS_ENTRY, FilesystemHttp.MIMETYPE_FS_ENTRIES,
-                    FilesystemHttp.MIMETYPE_FS_METADATA)
+                $"{FilesystemHttp.MIMETYPE_FS_ENTRIES} for one entry JSON object per line (mode and pattern query options), " +
+                $"{FilesystemHttp.MIMETYPE_FS_METADATA} for a JSON string-to-string metadata dictionary, or {FilesystemHttp.MIMETYPE_FS_SUPPORTS} " +
+                "for a JSON boolean without a response Content-Type (feature query option). " + ENTRY_DESCRIPTION + " Downloads support a single byte " +
+                "Range with Content-Range, and If-Modified-Since with Last-Modified and Cache-Control: no-cache. " +
+                "Optional index.html serving redirects directory URLs to a trailing slash.")
+                .WithMetadata(new ProducesResponseTypeAttribute(StatusCodes.Status200OK) {
+                    Description = "File bytes with a filename-derived media type, entry JSON, newline-delimited entry JSON, a metadata dictionary, " +
+                        "a boolean capability result, or an empty directory response."
+                })
                 .Produces<Stream>(StatusCodes.Status206PartialContent, BINARY)
                 .Produces(StatusCodes.Status302Found)
                 .Produces(StatusCodes.Status304NotModified)
@@ -112,9 +118,14 @@ namespace DProjects.Fs.Http {
                 $"Use {FilesystemHttp.MIMETYPE_FS_ENTRY_DIRECTORY} to create a directory. " +
                 $"{FilesystemHttp.MIMETYPE_FS_COPY}, {FilesystemHttp.MIMETYPE_FS_MOVE}, and {FilesystemHttp.MIMETYPE_FS_SYNC} carry JSON " +
                 "CopyRequest, MoveRequest, and SyncRequest bodies respectively. Source must be a complete public path within the current mount. " +
-                "Uploads and directory creation return entry JSON. Transfers return an empty body.")
-                .Produces<EntryDTO>(StatusCodes.Status200OK, FilesystemHttp.MIMETYPE_FS_ENTRY)
-                .Produces<EntryDTO>(StatusCodes.Status201Created, FilesystemHttp.MIMETYPE_FS_ENTRY)
+                $"Uploads and directory creation return {FilesystemHttp.MIMETYPE_FS_ENTRY}. Transfers return an empty body. " + ENTRY_DESCRIPTION)
+                .WithMetadata(
+                    new ProducesResponseTypeAttribute(StatusCodes.Status200OK) {
+                        Description = "The destination already existed. Returns entry JSON for an upload or directory operation, or an empty transfer response."
+                    },
+                    new ProducesResponseTypeAttribute(StatusCodes.Status201Created) {
+                        Description = "The destination was created. Returns entry JSON for an upload or directory operation, or an empty transfer response."
+                    })
                 .Produces(StatusCodes.Status415UnsupportedMediaType);
             Describe(endpoints.MapDelete(ROUTE, (HttpContext context, string? filesystemPath) => HandleAsync(context, filesystemPath, DeleteAsync)),
                 "Delete a filesystem entry",
@@ -484,7 +495,9 @@ namespace DProjects.Fs.Http {
             if (mount.HasValue && target != null && target.StartsWith("/", StringComparison.Ordinal)) {
                 int queryStart = target.IndexOf('?');
                 string rawPath = queryStart < 0 ? target : target[..queryStart];
-                if (TryGetRawMount(rawPath, mount, out string rawMount)) {
+                // a stripped target may start with the same segments as the complete mount
+                if (TryGetRawMount(rawPath, mount, out string rawMount) &&
+                    (!pathBase.HasValue || PathString.FromUriComponent(rawPath) != request.Path)) {
                     mountUri = rawMount;
                 } else if (group.HasValue && TryGetRawMount(rawPath, group, out string rawGroup)) {
                     // a proxy may set PathBase to a prefix it already removed from the request target

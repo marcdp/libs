@@ -136,31 +136,48 @@ var files = app.MapGroup("/shares").MapGroup("/files");
 app.Services.GetRequiredService<FilesystemHttpEndpoint>().Map(files);
 ```
 
-The default configuration requires an authenticated user. A named `AuthorizationPolicy` adds its requirements. Set `AllowAnonymous = true` with
-an empty policy to allow unauthenticated access where the host permits it. Parent route-group policies and the host's fallback policy still apply.
-Combining anonymous access with a named endpoint policy is a configuration error. The host supplies authentication schemes, policy definitions,
-and challenge and forbid behavior. Use separate singleton endpoint instances when mounts need independent providers or configuration.
+The default configuration requires an authenticated user, even when the host's default policy permits anonymous users. A named
+`AuthorizationPolicy` adds its requirements. With `AllowAnonymous = true` and an empty policy, the endpoint contributes no authorization
+requirement. Parent route-group authorization still applies, as does the host fallback policy when ASP.NET Core selects it. Combining anonymous
+access with a named endpoint policy is a configuration error. The host supplies authentication schemes, policy definitions, and challenge and
+forbid behavior. Use separate singleton endpoint instances when mounts need independent providers or configuration.
 
 The same filesystem HTTP protocol works with the existing .NET and JavaScript clients. The catch-all route accepts nested paths and both forms
 of a group root. Responses include `X-DPROJECTS-FS-PATH-PREFIX` with the complete public mount, including any upstream `PathBase`. Entry JSON paths
-are relative to `FilesystemPath`. Copy, move, and sync sources must be complete public paths within the same mount. If the app sets `PathBase` in
-middleware, run that middleware before routing.
+are relative to `FilesystemPath`. Copy, move, and sync sources must be complete public paths within the same mount. If a reverse proxy strips a
+public path prefix, set `PathBase` to that prefix before routing.
 
-Mutation requests return `405` when the endpoint or provider is read-only. In write-only mode, GET and HEAD return `405` and OPTIONS still reports
-the available methods for an existing entry. With default documents enabled, content GETs serve a directory's `index.html` if it exists and redirect
-slashless URLs with their query string intact. Entry, metadata, listing, and capability requests still address the directory itself.
+When the .NET client is configured below the mount, a subdirectory name that requires URL escaping can remain in the returned entry path.
+This comes from the client's existing comparison between the escaped base URL and the decoded entry path.
+
+ASP.NET Core routing returns `405 Method Not Allowed` when the path matches but no endpoint handles the method. More specific application routes
+and filesystem mounts can coexist with a root filesystem endpoint. Mutation requests also return `405` when the endpoint or provider is read-only.
+
+`WriteOnly` blocks GET and HEAD. It restricts HTTP operations and provides no confidentiality guarantee or secure upload-only storage model.
+OPTIONS can disclose whether an entry exists, and mutation operations can inspect existing entries. PUT can distinguish creation from replacement
+and return entry metadata.
+
+With default documents enabled, content GETs serve a directory's `index.html` if it exists and redirect slashless URLs with their query
+string intact. Entry, metadata, listing, and capability requests still address the directory itself.
 Set `AllowIfNotModifiedHeader = false` to disable the default conditional GET support.
 
 #### OpenAPI from the host
 
 Add `Microsoft.AspNetCore.OpenApi` to the host application. Call `builder.Services.AddOpenApi()` before building the app and `app.MapOpenApi()`
-before running it. The host can then serve the generated document at `/openapi/v1.json`. `DProjects.Fs.Http` uses standard ASP.NET Core endpoint metadata
-and has no direct OpenAPI package dependency.
+before running it. The host can then serve the generated document at `/openapi/v1.json`. `DProjects.Fs.Http` uses standard ASP.NET Core endpoint
+metadata and has no direct OpenAPI package dependency.
 
-API Explorer discovers one operation each for GET, HEAD, OPTIONS, PUT, DELETE, and PATCH on the catch-all path. Each operation has a summary,
-description, status codes, and response metadata where applicable. Descriptions cover the vendor media types, request DTOs, raw uploads,
-newline-delimited listings, byte ranges, and protocol headers. OpenAPI defines a single operation per HTTP method and path, so header-selected
-variants share that operation. The host owns document names, publication, grouping, security schemes, and any transformers that enrich this metadata.
+API Explorer discovers one operation each for GET, HEAD, OPTIONS, PUT, DELETE, and PATCH on the catch-all path. Operations have summaries,
+descriptions, status codes, and applicable response metadata. Partial downloads have binary response metadata using `application/octet-stream`
+as a representative media type. Files are served with a media type derived from their filename.
+
+GET 200 and PUT 200/201 describe their response variants in prose. GET can return file bytes, entry JSON with lowercase `file` and `directory`
+values, newline-delimited entry objects, a metadata dictionary, a boolean, or an empty directory response. PUT can return entry JSON or an empty
+transfer response. The default document omits schemas for these mixed responses. PUT and PATCH request bodies, vendor media types, and protocol
+headers are described in prose. Structured content-type restrictions on the route would change request matching.
+
+The host owns document names, publication, grouping, and security schemes. Host transformers can describe request and response variants by media
+type and add structured protocol headers and examples.
 
 ### Middleware hosting
 
