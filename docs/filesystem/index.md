@@ -10,8 +10,8 @@ extension operations. It references `DProjects.Utils` but no concrete filesystem
 
 `DProjects.Fs`, also targeting `netstandard2.0`, implements the base classes and general-purpose providers. It depends inward on the abstractions and
 on shared factory, stream, crypto, and utility packages. `DProjects.Fs.Aws` contains S3 and S3-bucket repository integration and depends on the core.
-`DProjects.Fs.Http` targets `net10.0` because it hosts the ASP.NET Core middleware; the HTTP client filesystem and its factory remain in the core
-project and use `HttpClient` directly.
+`DProjects.Fs.Http` targets `net10.0` and provides ASP.NET Core Minimal API and middleware hosting. The HTTP client filesystem and its factory
+remain in the core project and use `HttpClient` directly.
 
 The dependency direction is therefore:
 
@@ -97,6 +97,72 @@ omit passwords, API keys, or access secrets while retaining safe identity and op
 storage.
 
 ## Hosting an HTTP filesystem
+
+### Minimal API endpoints
+
+Register the filesystem URL factory and the endpoint as a singleton. The endpoint creates one filesystem from `FilesystemUrl` when the host resolves
+the singleton and disposes it when the host shuts down. The first positional option is the provider directory to expose.
+
+```csharp
+using DProjects.Factories;
+using DProjects.Fs;
+using DProjects.Fs.Http;
+using Microsoft.AspNetCore.Authentication.Cookies;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddFactoryByUrl<IFilesystem>(cfg => cfg.AddFactoriesFromAssembly<DProjects.Fs.Assembly>());
+builder.Services.AddSingleton(new FilesystemHttpEndpoint.Options("/public", "file:///data") {
+    Mode = FilesystemHttpEndpoint.Modes.ReadOnly,
+    AuthorizationPolicy = "FilesAccess",
+    AllowDefaultDocument = true
+});
+builder.Services.AddSingleton<FilesystemHttpEndpoint>();
+builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie();
+builder.Services.AddAuthorization(options => {
+    options.AddPolicy("FilesAccess", policy => policy.RequireClaim("scope", "files"));
+});
+
+var app = builder.Build();
+app.UseAuthentication();
+app.UseAuthorization();
+app.Services.GetRequiredService<FilesystemHttpEndpoint>().Map(app);
+app.Run();
+```
+
+To mount the filesystem under a group, pass the group to `Map`. More specific application endpoints can share the same application.
+
+```csharp
+var files = app.MapGroup("/shares").MapGroup("/files");
+app.Services.GetRequiredService<FilesystemHttpEndpoint>().Map(files);
+```
+
+The default configuration requires an authenticated user. A named `AuthorizationPolicy` adds its requirements. Set `AllowAnonymous = true` with
+an empty policy to allow unauthenticated access where the host permits it. Parent route-group policies and the host's fallback policy still apply.
+Combining anonymous access with a named endpoint policy is a configuration error. The host supplies authentication schemes, policy definitions,
+and challenge and forbid behavior. Use separate singleton endpoint instances when mounts need independent providers or configuration.
+
+The same filesystem HTTP protocol works with the existing .NET and JavaScript clients. The catch-all route accepts nested paths and both forms
+of a group root. Responses include `X-DPROJECTS-FS-PATH-PREFIX` with the complete public mount, including any upstream `PathBase`. Entry JSON paths
+are relative to `FilesystemPath`. Copy, move, and sync sources must be complete public paths within the same mount. If the app sets `PathBase` in
+middleware, run that middleware before routing.
+
+Mutation requests return `405` when the endpoint or provider is read-only. In write-only mode, GET and HEAD return `405` and OPTIONS still reports
+the available methods for an existing entry. With default documents enabled, content GETs serve a directory's `index.html` if it exists and redirect
+slashless URLs with their query string intact. Entry, metadata, listing, and capability requests still address the directory itself.
+Set `AllowIfNotModifiedHeader = false` to disable the default conditional GET support.
+
+#### OpenAPI from the host
+
+Add `Microsoft.AspNetCore.OpenApi` to the host application. Call `builder.Services.AddOpenApi()` before building the app and `app.MapOpenApi()`
+before running it. The host can then serve the generated document at `/openapi/v1.json`. `DProjects.Fs.Http` uses standard ASP.NET Core endpoint metadata
+and has no direct OpenAPI package dependency.
+
+API Explorer discovers one operation each for GET, HEAD, OPTIONS, PUT, DELETE, and PATCH on the catch-all path. Each operation has a summary,
+description, status codes, and response metadata where applicable. Descriptions cover the vendor media types, request DTOs, raw uploads,
+newline-delimited listings, byte ranges, and protocol headers. OpenAPI defines a single operation per HTTP method and path, so header-selected
+variants share that operation. The host owns document names, publication, grouping, security schemes, and any transformers that enrich this metadata.
+
+### Middleware hosting
 
 Mount `FilesystemHttpMiddleware` through the ASP.NET Core pipeline. Register an `IFactoryByUrl<IFilesystem>` for the providers you want to expose,
 then use `Map()` for a dedicated HTTP path. This example serves `/public` inside the provider at `/files`:
