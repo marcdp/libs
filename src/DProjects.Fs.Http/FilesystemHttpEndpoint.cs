@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using DProjects.Factories;
@@ -11,10 +13,14 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.OpenApi;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Microsoft.Net.Http.Headers;
+using Microsoft.OpenApi;
+using JsonOptions = Microsoft.AspNetCore.Http.Json.JsonOptions;
 
 namespace DProjects.Fs.Http {
 
@@ -46,10 +52,11 @@ namespace DProjects.Fs.Http {
         // consts
         private const string ROUTE = "/{**filesystemPath}";
         private const string BINARY = "application/octet-stream";
-        private const string MOUNT_DESCRIPTION = "The catch-all path is relative to the exposed filesystem root. " +
-            "X-DPROJECTS-FS-PATH-PREFIX identifies the complete public mount, including any upstream path base.";
-        private const string ENTRY_DESCRIPTION = "Entry JSON uses path, length, created, modified, type, etag, and flags. " +
-            "The type value is `file` or `directory`.";
+        private const string ANY_MEDIA_TYPE = "*/*";
+        private const string MOUNT_HEADER_DESCRIPTION = "Complete public filesystem mount, including any upstream PathBase. " +
+            "Present after the filesystem path is resolved.";
+        private const string ALLOW_DESCRIPTION = "Includes OPTIONS. GET and HEAD require a read-enabled mode. " +
+            "PUT, DELETE and PATCH require a write-enabled mode and a writable provider.";
 
         // vars
         private readonly Options mOptions;
@@ -83,34 +90,41 @@ namespace DProjects.Fs.Http {
             // register one operation per HTTP method at the same catch-all route
             Describe(endpoints.MapGet(ROUTE, (HttpContext context, string? filesystemPath) => HandleAsync(context, filesystemPath, GetAsync)),
                 "Read filesystem content or information",
-                $"GET streams file content using the file's media type. Set Accept to {FilesystemHttp.MIMETYPE_FS_ENTRY} for entry JSON, " +
-                $"{FilesystemHttp.MIMETYPE_FS_ENTRIES} for one entry JSON object per line (mode and pattern query options), " +
-                $"{FilesystemHttp.MIMETYPE_FS_METADATA} for a JSON string-to-string metadata dictionary, or {FilesystemHttp.MIMETYPE_FS_SUPPORTS} " +
-                "for a JSON boolean without a response Content-Type (feature query option). " + ENTRY_DESCRIPTION + " Downloads support a single byte " +
-                "Range with Content-Range, and If-Modified-Since with Last-Modified and Cache-Control: no-cache. " +
-                "Optional index.html serving redirects directory URLs to a trailing slash.")
+                "Select entry JSON, a listing or metadata by sending its response media type in Accept. " +
+                $"Use {FilesystemHttp.MIMETYPE_FS_SUPPORTS} in Accept to check a feature. Otherwise GET serves file content or an enabled index.html.")
                 .WithMetadata(new ProducesResponseTypeAttribute(StatusCodes.Status200OK) {
-                    Description = "File bytes with a filename-derived media type, entry JSON, newline-delimited entry JSON, a metadata dictionary, " +
-                        "a boolean capability result, or an empty directory response."
+                    Description = "File bytes use a filename-derived media type. A listing is newline-delimited entry JSON. " +
+                        "A capability check returns a JSON Boolean without a response Content-Type. " +
+                        "A directory content request returns an empty body if default document serving is disabled or no index.html file exists."
                 })
                 .Produces<Stream>(StatusCodes.Status206PartialContent, BINARY)
-                .Produces(StatusCodes.Status302Found)
-                .Produces(StatusCodes.Status304NotModified)
-                .Produces(StatusCodes.Status416RangeNotSatisfiable);
+                .WithMetadata(
+                    new ProducesResponseTypeAttribute(StatusCodes.Status302Found) {
+                        Description = "With default document serving enabled and an index.html present, redirect to the directory URL with a trailing slash."
+                    },
+                    new ProducesResponseTypeAttribute(StatusCodes.Status304NotModified) { Description = "The file has not changed since If-Modified-Since." },
+                    new ProducesResponseTypeAttribute(StatusCodes.Status416RangeNotSatisfiable) { Description = "The byte interval cannot be satisfied." })
+                .AddOpenApiOperationTransformer(DescribeGet);
             Describe(endpoints.MapMethods(ROUTE, [HttpMethods.Head], (HttpContext context, string? filesystemPath) =>
                 HandleAsync(context, filesystemPath, HeadAsync)), "Check filesystem entry existence",
-                "HEAD returns the entry's Content-Type and Content-Length without a response body.").Produces(StatusCodes.Status200OK);
+                "HEAD returns the entry's filename-derived Content-Type and length. All HEAD responses have an empty body.")
+                .Produces(StatusCodes.Status200OK)
+                .AddOpenApiOperationTransformer((operation, _, _) => {
+                    AddResponseHeader(operation.Responses!["200"], HeaderNames.ContentLength, "Entry length in bytes.",
+                        new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int64" });
+                    return Task.CompletedTask;
+                });
             Describe(endpoints.MapMethods(ROUTE, [HttpMethods.Options], (HttpContext context, string? filesystemPath) =>
                 HandleAsync(context, filesystemPath, OptionsAsync)), "Discover available filesystem methods",
-                "OPTIONS returns an Allow header for an existing entry, taking the endpoint mode and provider read-only flag into account.")
-                .Produces(StatusCodes.Status204NoContent);
+                "OPTIONS returns the allowed methods for an existing entry.", canBeDisabled: false)
+                .Produces(StatusCodes.Status204NoContent)
+                .AddOpenApiOperationTransformer((operation, _, _) => {
+                    AddResponseHeader(operation.Responses!["204"], HeaderNames.Allow, ALLOW_DESCRIPTION);
+                    return Task.CompletedTask;
+                });
             Describe(endpoints.MapPut(ROUTE, (HttpContext context, string? filesystemPath) => HandleAsync(context, filesystemPath, PutAsync)),
                 "Create, replace, append or transfer filesystem content",
-                $"PUT streams a raw upload with or without Content-Type. {FilesystemHttp.MIMETYPE_FS_APPEND} also carries raw bytes and appends. " +
-                $"Use {FilesystemHttp.MIMETYPE_FS_ENTRY_DIRECTORY} to create a directory. " +
-                $"{FilesystemHttp.MIMETYPE_FS_COPY}, {FilesystemHttp.MIMETYPE_FS_MOVE}, and {FilesystemHttp.MIMETYPE_FS_SYNC} carry JSON " +
-                "CopyRequest, MoveRequest, and SyncRequest bodies respectively. Source must be a complete public path within the current mount. " +
-                $"Uploads and directory creation return {FilesystemHttp.MIMETYPE_FS_ENTRY}. Transfers return an empty body. " + ENTRY_DESCRIPTION)
+                "Content-Type selects append, directory creation, copy, move or sync. With any other or omitted Content-Type, PUT uploads raw bytes.")
                 .WithMetadata(
                     new ProducesResponseTypeAttribute(StatusCodes.Status200OK) {
                         Description = "The destination already existed. Returns entry JSON for an upload or directory operation, or an empty transfer response."
@@ -118,17 +132,35 @@ namespace DProjects.Fs.Http {
                     new ProducesResponseTypeAttribute(StatusCodes.Status201Created) {
                         Description = "The destination was created. Returns entry JSON for an upload or directory operation, or an empty transfer response."
                     })
-                .Produces(StatusCodes.Status415UnsupportedMediaType);
+                .Produces(StatusCodes.Status415UnsupportedMediaType)
+                .AddOpenApiOperationTransformer(DescribePut);
             Describe(endpoints.MapDelete(ROUTE, (HttpContext context, string? filesystemPath) => HandleAsync(context, filesystemPath, DeleteAsync)),
-                "Delete a filesystem entry",
-                $"Set {FilesystemHttp.HEADER_FS_IF_ENTRY_FILE} to file or dir to select type-specific deletion.")
-                .Produces(StatusCodes.Status200OK);
+                "Delete a filesystem entry", "A successful deletion returns an empty body.")
+                .Produces(StatusCodes.Status200OK)
+                .AddOpenApiOperationTransformer((operation, _, _) => {
+                    operation.Parameters!.Add(new OpenApiParameter {
+                        Name = FilesystemHttp.HEADER_FS_IF_ENTRY_FILE, In = ParameterLocation.Header,
+                        Description = "Use file for file deletion or dir for directory deletion. Omit the header for generic deletion.",
+                        Schema = new OpenApiSchema { Type = JsonSchemaType.String, Enum = [JsonValue.Create("file"), JsonValue.Create("dir")] }
+                    });
+                    return Task.CompletedTask;
+                });
             Describe(endpoints.MapPatch(ROUTE, (HttpContext context, string? filesystemPath) => HandleAsync(context, filesystemPath, PatchAsync)),
                 "Update filesystem metadata or modification time",
-                $"Send a JSON PatchRequest using {FilesystemHttp.MIMETYPE_FS_ENTRY} or another JSON content type. " +
-                "A non-null Metadata dictionary takes precedence over Modified. A null or omitted Modified value makes no date change.")
+                "A non-null Metadata dictionary takes precedence over Modified. If both are null or omitted, the entry is unchanged. " +
+                "Other media types with a +json suffix are also accepted. Success returns an empty body.")
                 .Produces(StatusCodes.Status200OK)
-                .Produces(StatusCodes.Status415UnsupportedMediaType);
+                .Produces(StatusCodes.Status415UnsupportedMediaType)
+                .AddOpenApiOperationTransformer(async (operation, context, token) => {
+                    var schema = await context.GetOrCreateSchemaAsync(typeof(FilesystemHttp.PatchRequest), cancellationToken: token);
+                    operation.RequestBody = new OpenApiRequestBody {
+                        Required = true,
+                        Content = new Dictionary<string, OpenApiMediaType> {
+                            ["application/json"] = new() { Schema = schema },
+                            [FilesystemHttp.MIMETYPE_FS_ENTRY] = new() { Schema = schema }
+                        }
+                    };
+                });
         }
         public void Dispose() {
             // let the owner release the provider once even if disposal is repeated
@@ -138,17 +170,153 @@ namespace DProjects.Fs.Http {
         }
 
         // methods (private)
-        private static RouteHandlerBuilder Describe(RouteHandlerBuilder route, string summary, string description) {
-            // keep request media types in descriptions because Accepts also affects route matching
+        private static RouteHandlerBuilder Describe(RouteHandlerBuilder route, string summary, string description, bool canBeDisabled = true) {
+            if (canBeDisabled) {
+                route.Produces(StatusCodes.Status405MethodNotAllowed);
+            }
             return route.WithTags("Filesystem").WithSummary(summary)
-                .WithDescription($"{description} {MOUNT_DESCRIPTION} Disabled read or write operations return 405.")
+                .WithDescription(description)
                 .Produces(StatusCodes.Status400BadRequest)
                 .WithMetadata(new ProducesResponseTypeAttribute(StatusCodes.Status401Unauthorized) {
                     Description = "The filesystem provider denied access to the operation."
                 })
                 .Produces(StatusCodes.Status404NotFound)
-                .Produces(StatusCodes.Status405MethodNotAllowed)
-                .Produces(StatusCodes.Status500InternalServerError);
+                .Produces(StatusCodes.Status500InternalServerError)
+                .AddOpenApiOperationTransformer((operation, context, _) => {
+                    var path = (OpenApiParameter)operation.Parameters!.Single(parameter => parameter.Name == "filesystemPath");
+                    path.Description = "Path relative to the filesystem mount. It can span multiple directory segments. Use the mount URL to address the root.";
+                    path.Required = true;
+                    foreach (var responseType in context.Description.SupportedResponseTypes) {
+                        if (operation.Responses!.TryGetValue(responseType.StatusCode.ToString(), out var response)) {
+                            AddResponseHeader(response, FilesystemHttp.HEADER_FS_PATH_PREFIX, MOUNT_HEADER_DESCRIPTION);
+                        }
+                    }
+                    if (canBeDisabled && operation.Responses!.TryGetValue("405", out var disabled)) {
+                        AddResponseHeader(disabled, HeaderNames.Allow, ALLOW_DESCRIPTION);
+                    }
+                    return Task.CompletedTask;
+                });
+        }
+        private static Task DescribeGet(OpenApiOperation operation, OpenApiOperationTransformerContext context, CancellationToken token) {
+            // describe the query options and conditional download headers on the single GET
+            operation.Parameters!.Add(new OpenApiParameter {
+                Name = "mode", In = ParameterLocation.Query, Description = "Directory listing mode. Names are case-insensitive.",
+                Schema = new OpenApiSchema {
+                    Type = JsonSchemaType.String, Enum = [.. Enum.GetNames<GetModes>().Select(name => JsonValue.Create(name))],
+                    Default = JsonValue.Create(default(GetModes).ToString())
+                }
+            });
+            operation.Parameters.Add(new OpenApiParameter {
+                Name = "pattern", In = ParameterLocation.Query, Description = "Optional directory listing filter.",
+                Schema = new OpenApiSchema { Type = JsonSchemaType.String }
+            });
+            operation.Parameters.Add(new OpenApiParameter {
+                Name = "feature", In = ParameterLocation.Query, Description = "Required for capability checks. Names are case-insensitive.",
+                Schema = new OpenApiSchema { Type = JsonSchemaType.String, Enum = [.. Enum.GetNames<Features>().Select(name => JsonValue.Create(name))] }
+            });
+            operation.Parameters.Add(new OpenApiParameter {
+                Name = HeaderNames.Range, In = ParameterLocation.Header, Schema = new OpenApiSchema { Type = JsonSchemaType.String },
+                Description = "Single byte interval for file content. Supports closed, open-ended and suffix ranges. " +
+                    "Malformed ranges, other units and multiple intervals are ignored."
+            });
+            operation.Parameters.Add(new OpenApiParameter {
+                Name = HeaderNames.IfModifiedSince, In = ParameterLocation.Header, Schema = new OpenApiSchema { Type = JsonSchemaType.String },
+                Description = "HTTP date for a non-range file download when conditional GET is enabled. " +
+                    "Returns 304 if the file modification time, at second precision, is at or before this date."
+            });
+
+            var responses = operation.Responses!;
+            var partial = ((OpenApiResponse)responses["206"]).Content!;
+            var download = partial[BINARY];
+            partial.Remove(BINARY);
+            partial[ANY_MEDIA_TYPE] = download;
+            var full = (OpenApiResponse)responses["200"];
+            full.Content = new Dictionary<string, OpenApiMediaType> {
+                [ANY_MEDIA_TYPE] = download,
+                [FilesystemHttp.MIMETYPE_FS_ENTRY] = new() { Schema = GetEntrySchema(context.Document!) },
+                [FilesystemHttp.MIMETYPE_FS_ENTRIES] = new() {
+                    Schema = new OpenApiSchema { Type = JsonSchemaType.String, Description = "One entry JSON object per line. An empty listing has no lines." }
+                },
+                [FilesystemHttp.MIMETYPE_FS_METADATA] = new() {
+                    Schema = new OpenApiSchema { Type = JsonSchemaType.Object, AdditionalProperties = new OpenApiSchema { Type = JsonSchemaType.String } }
+                }
+            };
+            foreach (string status in new[] { "200", "304" }) {
+                AddResponseHeader(responses[status], HeaderNames.LastModified, "File modification time as an HTTP date when conditional GET is enabled.");
+                AddResponseHeader(responses[status], HeaderNames.CacheControl, "no-cache when conditional GET is enabled for a non-range download.");
+            }
+            AddResponseHeader(responses["206"], HeaderNames.ContentRange, "Returned byte interval and total file length.");
+            AddResponseHeader(responses["206"], HeaderNames.ContentLength, "Number of bytes in the returned interval.",
+                new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int64" });
+            AddResponseHeader(responses["302"], HeaderNames.Location, "Public directory URL with a trailing slash and the original query string.");
+            AddResponseHeader(responses["416"], HeaderNames.ContentRange, "Unsatisfied range and total file length, in the form bytes */length.");
+            return Task.CompletedTask;
+        }
+        private static async Task DescribePut(OpenApiOperation operation, OpenApiOperationTransformerContext context, CancellationToken token) {
+            // document body representations without adding content-type routing constraints
+            var binary = new OpenApiSchema { Type = JsonSchemaType.String, Format = "binary" };
+            operation.RequestBody = new OpenApiRequestBody {
+                Description = "Upload or append file bytes, create a directory, or send a copy, move or sync request. " +
+                    "The transfer source is the complete public HTTP path within this filesystem mount, including any upstream PathBase. " +
+                    "With the default JSON settings, sync mode accepts its enum name or integer equivalent.",
+                Content = new Dictionary<string, OpenApiMediaType> {
+                    [BINARY] = new() { Schema = binary },
+                    [FilesystemHttp.MIMETYPE_FS_APPEND] = new() { Schema = binary },
+                    [FilesystemHttp.MIMETYPE_FS_ENTRY_DIRECTORY] = new() { Schema = new OpenApiSchema { Description = "The body is ignored." } },
+                    [FilesystemHttp.MIMETYPE_FS_COPY] = new() { Schema = await DescribeTransfer(new FilesystemHttp.CopyRequest(), context, token) },
+                    [FilesystemHttp.MIMETYPE_FS_MOVE] = new() { Schema = await DescribeTransfer(new FilesystemHttp.MoveRequest(), context, token) },
+                    [FilesystemHttp.MIMETYPE_FS_SYNC] = new() { Schema = await DescribeTransfer(new FilesystemHttp.SyncRequest(), context, token) }
+                }
+            };
+            var entry = GetEntrySchema(context.Document!);
+            foreach (string status in new[] { "200", "201" }) {
+                ((OpenApiResponse)operation.Responses![status]).Content = new Dictionary<string, OpenApiMediaType> {
+                    [FilesystemHttp.MIMETYPE_FS_ENTRY] = new() { Schema = entry }
+                };
+            }
+        }
+        private static async Task<OpenApiSchema> DescribeTransfer<T>(T defaults, OpenApiOperationTransformerContext context, CancellationToken token) {
+            var schema = await context.GetOrCreateSchemaAsync(typeof(T), cancellationToken: token);
+            if (schema.Properties is not { } properties) {
+                return schema;
+            }
+            // use the host's HTTP JSON names and serialization for defaults
+            var jsonOptions = context.ApplicationServices.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions;
+            const string source = nameof(FilesystemHttp.CopyRequest.Source);
+            string sourceName = jsonOptions.PropertyNamingPolicy?.ConvertName(source) ?? source;
+            schema.Required ??= new HashSet<string>();
+            schema.Required.Add(sourceName);
+            foreach (var property in JsonSerializer.SerializeToElement(defaults, jsonOptions).EnumerateObject()) {
+                if (property.Name != sourceName && properties.TryGetValue(property.Name, out var propertySchema) && propertySchema is OpenApiSchema value) {
+                    value.Default = JsonNode.Parse(property.Value.GetRawText());
+                }
+            }
+            return schema;
+        }
+        private static OpenApiSchemaReference GetEntrySchema(OpenApiDocument document) {
+            // match EntryDTO.ToJson independently of the host's JSON serialization options
+            const string id = "DProjectsFilesystemEntry";
+            if (document.Components?.Schemas?.ContainsKey(id) != true) {
+                var properties = new Dictionary<string, IOpenApiSchema> {
+                    ["path"] = new OpenApiSchema { Type = JsonSchemaType.String },
+                    ["length"] = new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int64" },
+                    ["created"] = new OpenApiSchema { Type = JsonSchemaType.String, Format = "date-time" },
+                    ["modified"] = new OpenApiSchema { Type = JsonSchemaType.String, Format = "date-time" },
+                    ["type"] = new OpenApiSchema { Type = JsonSchemaType.String, Enum = [JsonValue.Create("file"), JsonValue.Create("directory")] },
+                    ["etag"] = new OpenApiSchema { Type = JsonSchemaType.String },
+                    ["flags"] = new OpenApiSchema { Type = JsonSchemaType.Integer, Format = "int32" }
+                };
+                document.AddComponent(id, new OpenApiSchema {
+                    Type = JsonSchemaType.Object, Properties = properties, Required = properties.Keys.ToHashSet()
+                });
+            }
+            return new OpenApiSchemaReference(id, document);
+        }
+        private static void AddResponseHeader(IOpenApiResponse response, string name, string description, OpenApiSchema? schema = null) {
+            if (response is OpenApiResponse inline) {
+                inline.Headers ??= new Dictionary<string, IOpenApiHeader>();
+                inline.Headers[name] = new OpenApiHeader { Description = description, Schema = schema ?? new OpenApiSchema { Type = JsonSchemaType.String } };
+            }
         }
         private async Task HandleAsync(HttpContext context, string? filesystemPath, Func<HttpContext, RequestPaths, Task> operation) {
             try {

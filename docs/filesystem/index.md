@@ -178,22 +178,22 @@ Set `AllowIfNotModifiedHeader = false` to disable the default conditional GET su
 
 #### OpenAPI from the host
 
-Add `Microsoft.AspNetCore.OpenApi` to the host application. Call `builder.Services.AddOpenApi()` before building the app and `app.MapOpenApi()`
-before running it. The host can then serve the generated document at `/openapi/v1.json`. `DProjects.Fs.Http` uses standard ASP.NET Core endpoint
-metadata and has no direct OpenAPI package dependency.
+`DProjects.Fs.Http` uses `Microsoft.AspNetCore.OpenApi` to attach operation metadata to the six native routes. Hosts can opt in by calling
+`builder.Services.AddOpenApi()` before building the app and `app.MapOpenApi()` before running it to serve `/openapi/v1.json`. The host controls
+document names, titles, versions, grouping, server URLs, security schemes, and publication.
 
-API Explorer discovers one operation each for GET, HEAD, OPTIONS, PUT, DELETE, and PATCH on the catch-all path. Operations have summaries,
-descriptions, status codes, and applicable response metadata. Partial downloads have binary response metadata using `application/octet-stream`
-as a representative media type. Files are served with a media type derived from their filename.
+The document includes query parameters, protocol headers, request body alternatives, and response schemas. Downloads use a media range for
+filename-derived content types. Directory listings are streams of newline-delimited entry JSON, represented as strings. Entry responses share a
+schema with lowercase `file` and `directory` type values. OpenAPI describes the catch-all as a required path parameter. Use the mount URL itself
+to address the filesystem root.
 
-GET 200 and PUT 200/201 describe their response variants in prose. GET can return file bytes, entry JSON with lowercase `file` and `directory`
-values, newline-delimited entry objects, a metadata dictionary, a boolean, or an empty directory response. PUT can return entry JSON or an empty
-transfer response. The default document omits schemas for these mixed responses. PUT and PATCH request bodies, vendor media types, and protocol
-headers are described in prose. Structured content-type restrictions on the route would change request matching.
+OpenAPI gives each HTTP method and path one operation. Read the GET description for the `Accept` selection rules and the capability check,
+which requires `feature` and returns a JSON Boolean without a response Content-Type. GET can also return an empty directory content response.
+PUT has an optional body, accepts raw uploads without Content-Type, and can return either entry JSON or an empty transfer response under the
+same success status. These conditions are described in the operation or response text.
 
-The endpoint documents `401` when a filesystem provider throws `UnauthorizedAccessException`. The host documents policy challenges, forbids,
-and security schemes for its own authorization configuration. The host also owns document names, publication, and grouping. Host transformers
-can describe request and response variants by media type and add structured protocol headers and examples.
+The endpoint documents `401` when a filesystem provider throws `UnauthorizedAccessException`. Host policy challenges and forbids are part of
+the host's authorization configuration.
 
 ### Middleware hosting
 
